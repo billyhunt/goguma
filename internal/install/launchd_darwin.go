@@ -266,7 +266,6 @@ func waitUntilUnloaded(serviceTarget string, privileged bool) {
 	}
 }
 
-// Uninstall removes everything BuildPlan creates.
 // uiPreferenceDomain is the menu bar app's UserDefaults suite.
 //
 // Duplicated from the app's bundle identifier because Go cannot read Swift's,
@@ -274,6 +273,11 @@ func waitUntilUnloaded(serviceTarget string, privileged bool) {
 // apart silently.
 const uiPreferenceDomain = "glass.goguma.ui"
 
+// Uninstall removes everything BuildPlan creates.
+//
+// That includes goguma-mark, which every job `import` wrapped still runs, so
+// the caller has to have put those jobs back first; the CLI's uninstall does,
+// and stops before calling this when it can't.
 func Uninstall(l paths.Layout, keepState bool) []error {
 	var errs []error
 
