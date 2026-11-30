@@ -21,7 +21,7 @@ import (
 var cmdInstall = &Command{
 	Name:    "install",
 	Summary: "install and start the background services",
-	Usage: `goguma install [--no-helper] [--dry-run]
+	Usage: `goguma install [--no-helper] [--allow-adhoc-helper] [--dry-run]
 
 Installs the binaries, registers the background service so it starts at login,
 and installs the privileged helper.
@@ -30,11 +30,19 @@ The helper is a separate root service that does exactly two things: block
 sleep, and register a wake with the OS. All scheduling and policy stays in the
 unprivileged background service. Installing it requires your password once.
 
-  --no-helper   skip the privileged helper. goguma will still hold sleep
-                off with the lid OPEN, but can't hold a lid-closed machine
-                awake, and can't schedule OS wakes, which is most of what
-                it is for.
-  --dry-run     print the steps without doing anything`,
+The helper is copied into a root-owned folder first, and its signature is
+checked there, on the copy that will actually run as root. A released helper
+must be signed with a Developer ID; anything else is refused unless you say
+you built it yourself.
+
+  --no-helper            skip the privileged helper. goguma will still hold
+                         sleep off with the lid OPEN, but can't hold a
+                         lid-closed machine awake, and can't schedule OS
+                         wakes, which is most of what it is for.
+  --allow-adhoc-helper   install a helper with no Developer ID behind it,
+                         which is what a build from source has. Only for a
+                         helper you built yourself.
+  --dry-run              print the steps without doing anything`,
 	Run: runInstall,
 }
 
@@ -43,6 +51,7 @@ func runInstall(ctx *Context, args []string) error {
 	fs.SetOutput(os.Stderr)
 	noHelper := fs.Bool("no-helper", false, "skip the privileged helper")
 	dryRun := fs.Bool("dry-run", false, "print steps only")
+	allowAdHoc := fs.Bool("allow-adhoc-helper", false, "install a helper you built yourself")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -53,7 +62,7 @@ func runInstall(ctx *Context, args []string) error {
 		return fmt.Errorf("preparing %s: %w", l.StateDir, err)
 	}
 
-	plan, err := install.BuildPlan(l, !*noHelper)
+	plan, err := install.BuildPlan(l, !*noHelper, *allowAdHoc)
 	if err != nil {
 		return err
 	}
@@ -121,7 +130,7 @@ func runInstall(ctx *Context, args []string) error {
 		// Everything else printed here is the tool describing itself. This is
 		// the operating system describing the actual bytes, and it is the only
 		// line on the screen that a tampered build could not produce.
-		if err := reportHelperSignature(r); err != nil {
+		if err := reportHelperSignature(r, l, *allowAdHoc); err != nil {
 			return err
 		}
 		r.Blank()
@@ -427,89 +436,192 @@ var cmdUninstall = &Command{
 Stops and removes the background service, the privileged helper, and the
 installed binaries. Removing the helper needs your password.
 
+Any crontab line or launchd job goguma wrapped is put back as it was first,
+keeping a backup. If one has been changed since and can't be put back safely,
+nothing is removed: each one is listed with how to fix it, and goguma-mark
+stays so those jobs keep running.
+
 Jobs, config, and run history are kept, so reinstalling picks up where you
 left off. Duration history takes weeks of real runs to accumulate and can't
 be reconstructed, so throwing it away is opt-in.
 
   --purge   also delete jobs, config, and run history
   --yes     don't ask for confirmation`,
-	Run: func(ctx *Context, args []string) error {
-		fs := flag.NewFlagSet("uninstall", flag.ContinueOnError)
-		fs.SetOutput(os.Stderr)
-		purge := fs.Bool("purge", false, "also delete jobs, config, and history")
-		assumeYes := fs.Bool("yes", false, "skip confirmation")
-		if err := fs.Parse(args); err != nil {
-			return err
-		}
-		keepState := !*purge
+	Run: runUninstall,
+}
 
-		r := ctx.Out
-		l := ctx.Layout
+func runUninstall(ctx *Context, args []string) error {
+	fs := flag.NewFlagSet("uninstall", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	purge := fs.Bool("purge", false, "also delete jobs, config, and history")
+	assumeYes := fs.Bool("yes", false, "skip confirmation")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	keepState := !*purge
 
-		r.Line(r.Bold("This will remove:"))
-		for _, a := range install.Artifacts(l) {
-			marker := r.Muted("  (not present)")
-			if _, err := os.Stat(a); err == nil {
-				marker = ""
-			}
-			r.Printf("  %s %s%s\n", r.Muted("·"), a, marker)
-		}
-		for _, h := range agenthooks.Harnesses {
-			if h.Present() && agenthooks.Inspect(h, gogumaBinDir()).Installed {
-				r.Printf("  %s %s %s\n", r.Muted("·"), shortenHome(h.Path()),
-					r.Muted("(goguma's line only)"))
-			}
-		}
-		if keepState {
-			r.Printf("  %s %s %s\n", r.Muted("·"), l.StateDir, r.Good("(kept)"))
-		} else {
-			r.Printf("  %s %s %s\n", r.Muted("·"), l.StateDir,
-				r.Warn("including all jobs and run history"))
+	r := ctx.Out
+	l := ctx.Layout
+
+	// Found before anything is asked or removed, because a job that can't be
+	// put back stops the whole uninstall.
+	wraps := planWrapRestore(ctx)
+	if len(wraps.stuck) > 0 {
+		r.Line(r.Bold("goguma wrapped jobs that it can't put back safely:"))
+		for _, s := range wraps.stuck {
+			r.Problem(fmt.Sprintf("%s: %s", shortenHome(s.where), s.why), s.fix)
 		}
 		r.Blank()
+		r.Line(r.Muted("Nothing was removed, so goguma-mark is still there and those jobs still run."))
+		return fmt.Errorf("uninstall stopped: %d wrapped job(s) need putting back by hand first",
+			len(wraps.stuck))
+	}
 
-		if !*assumeYes {
-			fmt.Fprintf(os.Stdout, "Continue? [y/N]: ")
-			line, err := readLine()
-			if err != nil || !strings.EqualFold(strings.TrimSpace(line), "y") {
-				r.Line(r.Muted("Cancelled, nothing was changed."))
-				return nil
-			}
+	r.Line(r.Bold("This will remove:"))
+	for _, a := range install.Artifacts(l) {
+		marker := r.Muted("  (not present)")
+		if _, err := os.Stat(a); err == nil {
+			marker = ""
 		}
-
-		// Cancel the pending OS wake while the daemon can still reach the
-		// helper. Pause does exactly the teardown uninstall needs (release
-		// holds, cancel the wake, clear the bookkeeping); without it the
-		// wake survived in the OS schedule and the machine woke once, or
-		// with wake-or-power-on powered itself on, for a tool that was
-		// already gone. Best-effort: a daemon that is not running has
-		// nothing registered to cancel through it.
-		_ = callDaemon(ctx, ipc.OpPause, nil, nil)
-
-		// Take goguma's line back out of every agent it was added to, before
-		// the binary it names stops existing.
-		//
-		// Left behind, that line is a command that cannot run, fired on every
-		// prompt and every tool call of an agent that has nothing to do with
-		// goguma any more. Uninstalling a tool must not leave the tools around
-		// it worse off, and this is the only thing goguma writes that lives
-		// outside its own directories.
-		removeAgentHooks(ctx)
-
-		errs := install.Uninstall(l, keepState)
-		for _, e := range errs {
-			r.Problem(e.Error(), "")
+		r.Printf("  %s %s%s\n", r.Muted("·"), a, marker)
+	}
+	for _, h := range agenthooks.Harnesses {
+		if h.Present() && agenthooks.Inspect(h, gogumaBinDir()).Installed {
+			r.Printf("  %s %s %s\n", r.Muted("·"), shortenHome(h.Path()),
+				r.Muted("(goguma's line only)"))
 		}
-		if len(errs) > 0 {
-			return fmt.Errorf("uninstall finished with %d problem(s)", len(errs))
-		}
+	}
+	for _, w := range wraps.crontab {
+		r.Printf("  %s %s %s\n", r.Muted("·"), fmt.Sprintf("crontab line %d", w.line),
+			r.Muted("(goguma's wrapper only, the job is put back as it was)"))
+	}
+	for _, w := range wraps.launchd {
+		r.Printf("  %s %s %s\n", r.Muted("·"), shortenHome(w.path),
+			r.Muted("(goguma's wrapper only, the job is put back as it was)"))
+	}
+	if keepState {
+		r.Printf("  %s %s %s\n", r.Muted("·"), l.StateDir, r.Good("(kept)"))
+	} else {
+		r.Printf("  %s %s %s\n", r.Muted("·"), l.StateDir,
+			r.Warn("including all jobs and run history"))
+	}
+	r.Blank()
 
-		r.Printf("%s uninstalled cleanly\n", r.Good(r.Sym().OK))
-		if keepState {
-			r.Printf("  %s\n", r.Muted("jobs and history are still in "+l.StateDir))
+	if !*assumeYes {
+		fmt.Fprintf(os.Stdout, "Continue? [y/N]: ")
+		line, err := readLine()
+		if err != nil || !strings.EqualFold(strings.TrimSpace(line), "y") {
+			r.Line(r.Muted("Cancelled, nothing was changed."))
+			return nil
 		}
-		return nil
-	},
+	}
+
+	// The wraps go first, while goguma-mark still exists.
+	//
+	// A wrapped job runs goguma-mark, which runs the job. Deleting goguma-mark
+	// with the wrap still in place leaves a job that fails with "command not
+	// found" on every run, silently, after an uninstall that said it was
+	// clean. If putting one back fails here, the uninstall stops with
+	// goguma-mark still in place, for the same reason.
+	if err := wraps.restore(ctx); err != nil {
+		r.Problem(err.Error(), "fix that job, then run goguma uninstall again")
+		return fmt.Errorf("uninstall stopped before removing anything, so goguma-mark is still there")
+	}
+
+	// Cancel the pending OS wake while the daemon can still reach the
+	// helper. Pause does exactly the teardown uninstall needs (release
+	// holds, cancel the wake, clear the bookkeeping); without it the
+	// wake survived in the OS schedule and the machine woke once, or
+	// with wake-or-power-on powered itself on, for a tool that was
+	// already gone. Best-effort: a daemon that is not running has
+	// nothing registered to cancel through it.
+	_ = callDaemon(ctx, ipc.OpPause, nil, nil)
+
+	// Take goguma's line back out of every agent it was added to, before
+	// the binary it names stops existing.
+	//
+	// Left behind, that line is a command that cannot run, fired on every
+	// prompt and every tool call of an agent that has nothing to do with
+	// goguma any more. Uninstalling a tool must not leave the tools around
+	// it worse off. Together with the wraps put back above, these are the
+	// things goguma writes outside its own directories.
+	removeAgentHooks(ctx)
+
+	errs := install.Uninstall(l, keepState)
+	for _, e := range errs {
+		r.Problem(e.Error(), "")
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("uninstall finished with %d problem(s)", len(errs))
+	}
+
+	r.Printf("%s uninstalled cleanly\n", r.Good(r.Sym().OK))
+	if keepState {
+		r.Printf("  %s\n", r.Muted("jobs and history are still in "+l.StateDir))
+	}
+	return nil
+}
+
+// stuckWrap is a job goguma wrapped and won't put back on its own: it was
+// changed since, it can't be read, or it needs root.
+type stuckWrap struct {
+	where, why, fix string
+}
+
+// wrapRestore is everything uninstall has to put back before goguma-mark can
+// go.
+type wrapRestore struct {
+	crontabBefore string
+	crontab       []crontabUnwrap
+	launchd       []launchdUnwrap
+	stuck         []stuckWrap
+}
+
+// planWrapRestore finds every wrap that names the goguma-mark uninstall is
+// about to delete. Wraps naming some other copy (a build tree, say) are left
+// alone: removing this install doesn't break them.
+func planWrapRestore(ctx *Context) wrapRestore {
+	mark := filepath.Join(ctx.Layout.BinDir, "goguma-mark")
+	var p wrapRestore
+
+	text, err := readCrontabIfAny()
+	if err != nil {
+		p.stuck = append(p.stuck, stuckWrap{
+			where: "your crontab",
+			why:   err.Error() + ", so goguma can't tell whether it wrapped anything there",
+			fix:   "check that 'crontab -l' works, then run goguma uninstall again",
+		})
+	} else {
+		var stuck []stuckWrap
+		p.crontabBefore = text
+		p.crontab, stuck = crontabWraps(text, mark)
+		p.stuck = append(p.stuck, stuck...)
+	}
+
+	launchd, stuck := planLaunchdRestore(ctx, mark)
+	p.launchd = launchd
+	p.stuck = append(p.stuck, stuck...)
+	return p
+}
+
+// restore puts back every wrap in the plan, stopping at the first that fails.
+func (p wrapRestore) restore(ctx *Context) error {
+	r := ctx.Out
+	if len(p.crontab) > 0 {
+		if err := restoreCrontabWraps(ctx, p.crontabBefore, p.crontab); err != nil {
+			return fmt.Errorf("putting your crontab back: %w", err)
+		}
+		r.Printf("%s %s\n", r.Good(r.Sym().OK), r.Muted(fmt.Sprintf(
+			"put back %d crontab line(s) (the wrapped crontab is in %s)",
+			len(p.crontab), shortHome(filepath.Join(ctx.Layout.StateDir, "crontab.before-uninstall")))))
+	}
+	for _, u := range p.launchd {
+		if err := restoreLaunchdWrap(ctx, u); err != nil {
+			return fmt.Errorf("putting %s back: %w", shortenHome(u.path), err)
+		}
+		r.Printf("%s %s\n", r.Good(r.Sym().OK), r.Muted("put back "+shortenHome(u.path)))
+	}
+	return nil
 }
 
 // helperSocketPath is exposed for doctor.
@@ -531,22 +643,23 @@ func pluralSteps(n int) string {
 // print just as convincingly. `codesign --verify` is the operating system
 // reading the actual bytes, and a binary altered after signing fails it.
 //
-// A missing or unrunnable `codesign` prints nothing rather than claiming
-// anything, because "we could not check" and "we checked and it is fine" must
-// never look the same.
-func reportHelperSignature(r *render.Renderer) error {
-	src, err := install.HelperSource()
+// This is the early look, before the password prompt, so a helper that would
+// be refused is refused before anyone types a password for it. It reads a
+// file the user can rewrite, so it is not what lets the helper in: the
+// install step checks again, with the same rules, on the root-owned copy it
+// is about to move into place.
+func reportHelperSignature(r *render.Renderer, l paths.Layout, allowAdHoc bool) error {
+	src, err := install.HelperSource(l)
 	if err != nil {
 		// Nothing to verify yet; BuildPlan already failed for this reason if
 		// it mattered.
 		return nil
 	}
-	sig, err := install.VerifyHelper(src)
+	sig, err := install.VerifyHelper(src, allowAdHoc)
 	if err != nil {
 		// Returned, not printed. The dispatcher renders whatever comes back,
 		// so printing here as well put the same failure on screen twice.
-		return fmt.Errorf(
-			"%w\n  refusing to install it as root; download goguma again from the releases page", err)
+		return err
 	}
 	if desc := sig.Describe(); desc != "" {
 		r.Blank()

@@ -22,9 +22,10 @@ type Plan struct {
 	Steps []Step
 }
 
-// HelperSource resolves the helper binary this install would copy, so the
-// caller can inspect it before anything runs as root.
-func HelperSource() (string, error) { return findBinary("goguma-helper") }
+// HelperSource resolves the helper binary this install would copy, searching
+// the same places BuildPlan does, so the caller can look at the same file
+// before anything runs as root.
+func HelperSource(l paths.Layout) (string, error) { return findBinary("goguma-helper", l.BinDir) }
 
 // Step is one action, with whether it needs elevation.
 type Step struct {
@@ -38,13 +39,18 @@ type Step struct {
 	Run  func() error
 }
 
-// VerifyHelper reports what the operating system says about the helper binary
-// this install would place as root.
+// VerifyHelper reports what the operating system says about a helper binary,
+// and whether goguma will install it as root.
 //
-// Exported because the decision belongs to the caller: the CLI prints the
-// identity and refuses on a bad signature, which is a policy choice rather
-// than something a plan builder should make on its own.
-func VerifyHelper(path string) (Signature, error) { return checkSignature(path) }
+// The rules: the signature has to check out, and it has to be a Developer ID,
+// unless allowAdHoc says this is a helper the user built from source. The
+// install step applies them to the root-owned staged copy it is about to put
+// in place; the CLI applies them to the source first, only so a helper that
+// would be refused is refused before a password is typed for it.
+func VerifyHelper(path string, allowAdHoc bool) (Signature, error) {
+	sig, err := checkSignature(path)
+	return sig, helperPolicy(sig, err, path, allowAdHoc)
+}
 
 // Artifacts lists every path an install creates.
 func Artifacts(l paths.Layout) []string {

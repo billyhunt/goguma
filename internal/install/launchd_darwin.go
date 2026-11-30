@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/junnam586/goguma/internal/paths"
@@ -109,7 +110,10 @@ func helperPlist(label, binary string, ownerUID int) string {
 }
 
 // BuildPlan assembles the install steps for macOS.
-func BuildPlan(l paths.Layout, withHelper bool) (*Plan, error) {
+//
+// allowAdHocHelper lets a helper with no Developer ID behind it be installed;
+// see helperPolicy.
+func BuildPlan(l paths.Layout, withHelper, allowAdHocHelper bool) (*Plan, error) {
 	cliSrc, err := findBinary("goguma")
 	if err != nil {
 		return nil, err
@@ -182,14 +186,7 @@ func BuildPlan(l paths.Layout, withHelper bool) (*Plan, error) {
 			Privileged:  true,
 			Path:        l.HelperBinary,
 			Run: func() error {
-				if err := sudoRun("mkdir", "-p", filepath.Dir(l.HelperBinary)); err != nil {
-					return err
-				}
-				// Root-owned and not group- or world-writable: a LaunchDaemon
-				// must never execute a binary the unprivileged user can
-				// rewrite, or the privilege separation is decorative.
-				return sudoRun("install", "-o", "root", "-g", "wheel", "-m", "755",
-					helperSrc, l.HelperBinary)
+				return installHelper(helperSrc, l.HelperBinary, allowAdHocHelper)
 			},
 		}, Step{
 			Description: "write the LaunchDaemon for the privileged helper",
@@ -206,6 +203,121 @@ func BuildPlan(l paths.Layout, withHelper bool) (*Plan, error) {
 		})
 	}
 	return p, nil
+}
+
+// installHelper puts the helper in place as root, checking the bytes that
+// will run rather than the bytes that were offered.
+func installHelper(src, dst string, allowAdHoc bool) error {
+	return helperStager{
+		root: sudoRun,
+		verify: func(path string) error {
+			_, err := VerifyHelper(path, allowAdHoc)
+			return err
+		},
+		rootOnly: rootOnly,
+	}.install(src, dst)
+}
+
+// helperStager is the privileged half of installing the helper, with the
+// three things it does to the outside world named, so a test can stand in for
+// them without root.
+type helperStager struct {
+	// root runs a command as root.
+	root func(args ...string) error
+	// verify applies the signature policy to a path.
+	verify func(path string) error
+	// rootOnly fails unless a path and every directory above it can be
+	// changed by root alone.
+	rootOnly func(path string) error
+}
+
+// install copies src into a root-owned staging folder, verifies that copy,
+// and renames it over dst.
+//
+// The order is the point. This used to verify src, which sits in a folder the
+// user can write to, and then have sudo copy src into place: anything running
+// as the user could swap the file between the check and the copy, and the
+// user's own password would install it as root. Now src is read exactly once,
+// by the root copy into staging, and everything after that looks only at the
+// staged copy, which nothing but root can change. The rename at the end is
+// within one directory, so it is atomic: dst is either the old helper or the
+// verified new one, never a partial file.
+//
+// It takes the same password prompt as before. Every step is sudo, and sudo
+// asks once and remembers.
+func (h helperStager) install(src, dst string) error {
+	dir := filepath.Dir(dst)
+	if err := h.root("mkdir", "-p", dir); err != nil {
+		return err
+	}
+	// Before root writes anything there: a folder the user can change is a
+	// folder where the staged copy, or the installed helper itself, could be
+	// swapped after the check.
+	if err := h.rootOnly(dir); err != nil {
+		return err
+	}
+
+	staging := filepath.Join(dir, ".goguma-helper.staging")
+	staged := filepath.Join(staging, filepath.Base(dst))
+	clean := func() { _ = h.root("rm", "-rf", staging) }
+
+	// Whatever an interrupted install left here is root's, and is removed
+	// rather than trusted.
+	clean()
+	if err := h.root("install", "-d", "-o", "root", "-g", "wheel", "-m", "755", staging); err != nil {
+		return err
+	}
+	// Root-owned and not group- or world-writable: a LaunchDaemon must never
+	// execute a binary the unprivileged user can rewrite, or the privilege
+	// separation is decorative.
+	if err := h.root("install", "-o", "root", "-g", "wheel", "-m", "755", src, staged); err != nil {
+		clean()
+		return err
+	}
+	if err := h.rootOnly(staged); err != nil {
+		clean()
+		return err
+	}
+	if err := h.verify(staged); err != nil {
+		clean()
+		return err
+	}
+	if err := h.root("mv", "-f", staged, dst); err != nil {
+		clean()
+		return err
+	}
+	clean()
+	return nil
+}
+
+// rootOnly fails unless path, and every directory above it, is owned by root
+// and not writable by group or others.
+//
+// Any one of them being writable by somebody else is enough to swap the file
+// at path, so all of them are checked. Symbolic links are refused rather than
+// followed, so the path checked is the path used.
+func rootOnly(path string) error {
+	for p := filepath.Clean(path); ; p = filepath.Dir(p) {
+		fi, err := os.Lstat(p)
+		if err != nil {
+			return err
+		}
+		st, ok := fi.Sys().(*syscall.Stat_t)
+		switch {
+		case !ok:
+			return fmt.Errorf("couldn't tell who owns %s, so the helper won't be installed under it", p)
+		case fi.Mode()&os.ModeSymlink != 0:
+			return fmt.Errorf("%s is a symbolic link, so the helper won't be installed under it; "+
+				"point it at a real folder owned by root", p)
+		case st.Uid != 0 || fi.Mode().Perm()&0o022 != 0:
+			return fmt.Errorf("%s can be changed by someone other than root, so a helper installed "+
+				"under it could be swapped for another program; make it root's with "+
+				"sudo chown root:wheel %q && sudo chmod go-w %q, then install again", p, p, p)
+		}
+		if filepath.Dir(p) == p {
+			return nil
+		}
+	}
 }
 
 // bootoutSettleTimeout bounds the wait for a service to actually disappear.
@@ -266,7 +378,6 @@ func waitUntilUnloaded(serviceTarget string, privileged bool) {
 	}
 }
 
-// Uninstall removes everything BuildPlan creates.
 // uiPreferenceDomain is the menu bar app's UserDefaults suite.
 //
 // Duplicated from the app's bundle identifier because Go cannot read Swift's,
@@ -274,6 +385,11 @@ func waitUntilUnloaded(serviceTarget string, privileged bool) {
 // apart silently.
 const uiPreferenceDomain = "glass.goguma.ui"
 
+// Uninstall removes everything BuildPlan creates.
+//
+// That includes goguma-mark, which every job `import` wrapped still runs, so
+// the caller has to have put those jobs back first; the CLI's uninstall does,
+// and stops before calling this when it can't.
 func Uninstall(l paths.Layout, keepState bool) []error {
 	var errs []error
 

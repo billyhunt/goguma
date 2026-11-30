@@ -97,6 +97,7 @@ func readLaunchdEntry(ctx context.Context, path string) (Entry, bool) {
 }
 
 func entryFromPlist(p launchdPlist, label, path string) Entry {
+	systemWide := SystemWidePlist(path)
 	e := Entry{
 		Name:        nameFromLabel(label),
 		Source:      SourceLaunchd,
@@ -104,8 +105,11 @@ func entryFromPlist(p launchdPlist, label, path string) Entry {
 		File:        path,
 		Command:     commandOf(p),
 		SystemOwned: isSystemOwned(label),
-		// ProgramArguments is editable, so the wrapper can be inserted.
-		Wrappable: true,
+		SystemWide:  systemWide,
+		// ProgramArguments is editable, so the wrapper can be inserted, but
+		// only into a job that runs as the user who owns the wrapper. See
+		// SystemWidePlist.
+		Wrappable: !systemWide,
 	}
 
 	// A resident service is never "missed": it is already running when the
@@ -147,6 +151,25 @@ func commandOf(p launchdPlist) string {
 		return strings.Join(p.ProgramArguments, " ")
 	}
 	return p.Program
+}
+
+// SystemWidePlist reports whether a plist defines a job that runs as root
+// (/Library/LaunchDaemons) or in every user's session (/Library/LaunchAgents).
+//
+// These are scanned, because a nightly system job is as worth waking for as a
+// personal one, but goguma never puts its wrapper into them. The wrapper is
+// ~/.local/bin/goguma-mark, a file the user owns. A root job that runs it
+// runs, as root, whatever any program running as the user last wrote there,
+// and a global agent runs it inside other people's sessions. Wrapping one of
+// these would turn goguma into the easiest privilege escalation on the Mac.
+func SystemWidePlist(path string) bool {
+	path = filepath.Clean(path)
+	for _, dir := range []string{"/Library/LaunchAgents", "/Library/LaunchDaemons"} {
+		if strings.HasPrefix(path, dir+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
 }
 
 // isSystemOwned identifies OS-vendor entries.

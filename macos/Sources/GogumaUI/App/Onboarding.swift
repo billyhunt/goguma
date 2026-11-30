@@ -76,10 +76,26 @@ enum Onboarding {
         // Quoted: the bundle lives wherever it was dragged, and
         // "/Users/x/Downloads/My Apps/goguma.app" is an ordinary path.
         let quoted = "'" + cli.path.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        // A copy built with make-app.sh is ad-hoc signed, and `goguma install`
+        // refuses an ad-hoc helper unless told otherwise. Ask in Terminal,
+        // where the password prompt is anyway, rather than passing the flag
+        // silently: the person who built it is the only one who can vouch for it.
         let body = """
             #!/bin/bash
             clear
-            \(quoted) install
+            cli=\(quoted)
+            flags=()
+            if /usr/bin/codesign -dvvv "$(dirname "$cli")/goguma-helper" 2>&1 | /usr/bin/grep -q 'Signature=adhoc'; then
+              echo "This copy of goguma was built on this Mac, so its helper is not signed"
+              echo "with a Developer ID and goguma can't confirm who built it."
+              read -r -p "Install the helper from this build anyway? [y/N] " answer
+              case "$answer" in
+                [yY]*) flags=(--allow-adhoc-helper) ;;
+                *) echo "Setup cancelled. Nothing was installed."; exit 1 ;;
+              esac
+              echo
+            fi
+            "$cli" install "${flags[@]}"
             status=$?
             echo
             if [ $status -ne 0 ]; then

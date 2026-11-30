@@ -108,7 +108,9 @@ Also available as a release archive, via `go install`, or built from source
 with `go build ./cmd/...`. The Mac app is a universal binary, so Intel and
 Apple silicon run the same download; the command line archives are per
 architecture and Homebrew picks the right one. Linux builds ship for amd64 and
-arm64 and pass CI on every commit.
+arm64 and pass CI on every commit. A helper you build yourself carries an
+ad-hoc signature rather than a Developer ID, so install it with
+`goguma install --allow-adhoc-helper`.
 
 ## Usage
 
@@ -326,7 +328,8 @@ and `rtcwake` to set the alarm. Windows isn't supported.
 **Where's the menu bar app?**
 In the [release download](https://github.com/junnam586/goguma/releases/latest),
 or build it yourself from [`macos/`](macos/README.md) by running
-`cd macos && ./scripts/make-app.sh`.
+`cd macos && ./scripts/make-app.sh`. Setting up from a locally built app asks
+before it installs that build's helper.
 
 **How do I hear when something breaks?**
 [getgoguma.com/updates](https://getgoguma.com/updates).

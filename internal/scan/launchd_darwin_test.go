@@ -41,3 +41,38 @@ func TestCalendarArrayMergesWeekdays(t *testing.T) {
 		t.Errorf("cronFromCalendar = %q, want %q", got, "30 9 * * 1,5")
 	}
 }
+
+// A system-wide job is scanned like any other, so it can still be woken for,
+// but it is never offered for wrapping. The wrapper lives in the user's home
+// folder, and a root daemon or a global agent running it would run whatever
+// any program the user runs last wrote there, as root or in someone else's
+// session.
+func TestSystemWidePlistsAreScannedButNeverWrappable(t *testing.T) {
+	p := launchdPlist{
+		Label:            "com.example.nightly",
+		ProgramArguments: []string{"/usr/local/bin/nightly"},
+		StartCalendar:    json.RawMessage(`{"Hour": 3, "Minute": 0}`),
+	}
+	cases := []struct {
+		path       string
+		systemWide bool
+	}{
+		{"/Users/someone/Library/LaunchAgents/com.example.nightly.plist", false},
+		{"/Library/LaunchAgents/com.example.nightly.plist", true},
+		{"/Library/LaunchDaemons/com.example.nightly.plist", true},
+		{"/Library/LaunchDaemons/../LaunchDaemons/com.example.nightly.plist", true},
+	}
+	for _, c := range cases {
+		e := entryFromPlist(p, p.Label, c.path)
+		if e.Schedule != "0 3 * * *" {
+			t.Errorf("%s: schedule = %q, so the job would no longer be woken for", c.path, e.Schedule)
+		}
+		if e.SystemWide != c.systemWide {
+			t.Errorf("%s: SystemWide = %v, want %v", c.path, e.SystemWide, c.systemWide)
+		}
+		if e.Wrappable == c.systemWide {
+			t.Errorf("%s: Wrappable = %v; a system-wide job must never be wrappable "+
+				"and a personal one should be", c.path, e.Wrappable)
+		}
+	}
+}

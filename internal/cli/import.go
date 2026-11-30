@@ -409,6 +409,12 @@ const (
 func chooseAction(ctx *Context, c scan.Candidate, others []scan.Candidate, registered []string, assumeYes bool) importAction {
 	r := ctx.Out
 
+	// A system-wide job is never offered the wrapper, however it is asked.
+	// See chooseSystemWideAction.
+	if c.SystemWide {
+		return chooseSystemWideAction(ctx, c, others, registered, assumeYes)
+	}
+
 	// A job the user cannot instrument gets a different, honest set of
 	// options. Offering to wrap a command line that lives inside another
 	// application's config would be advice they cannot act on.
@@ -437,13 +443,7 @@ func chooseAction(ctx *Context, c scan.Candidate, others []scan.Candidate, regis
 	case scan.SourceCrontab:
 		r.Printf("          %s\n", r.Muted("goguma changes this crontab line to, keeping a backup:"))
 	case scan.SourceLaunchd:
-		if needsRootToWrap(c.File) {
-			r.Printf("          %s\n", r.Muted(
-				"goguma edits the plist and reloads the job, keeping a backup."))
-			r.Printf("          %s\n", r.Warn("this one is system-wide, so it asks for your password:"))
-		} else {
-			r.Printf("          %s\n", r.Muted("goguma edits the plist and reloads the job, keeping a backup:"))
-		}
+		r.Printf("          %s\n", r.Muted("goguma edits the plist and reloads the job, keeping a backup:"))
 	default:
 		r.Printf("          %s\n", r.Muted("change the "+string(c.Source)+" line to:"))
 	}
@@ -522,6 +522,95 @@ func chooseUnwrappableAction(ctx *Context, c scan.Candidate, assumeYes bool) imp
 		}
 		r.Printf("      %s\n", r.Muted("please answer k, p, or s"))
 	}
+}
+
+// chooseSystemWideAction handles a launchd job in /Library/LaunchDaemons or
+// /Library/LaunchAgents.
+//
+// The wrapper is not on the list, not even behind a warning. It used to be,
+// through sudo, and the result was a root daemon running
+// ~/.local/bin/goguma-mark: a file any program running as the user can
+// replace, so the next run of the job ran that program as root. A global
+// agent did the same thing inside every other user's session. No amount of
+// care in the edit fixes that, because the problem is who owns the file being
+// run, so the honest choice is between the two detections that change
+// nothing: a pattern when one identifies this job and nothing else, otherwise
+// a fixed wake window.
+func chooseSystemWideAction(ctx *Context, c scan.Candidate, others []scan.Candidate, registered []string, assumeYes bool) importAction {
+	r := ctx.Out
+
+	pattern := detect.SuggestPattern(c.Command)
+	patternUsable := detect.Distinctive(pattern, append(siblingCommands(c, others), registered...))
+	recommended := actionWakeOnly
+	if patternUsable {
+		recommended = actionPattern
+	}
+
+	if assumeYes {
+		how := "as wake-only"
+		if recommended == actionPattern {
+			how = "with pattern detection"
+		}
+		r.Printf("      %s registering %s %s\n", r.Good(r.Sym().OK), how,
+			r.Muted("(goguma doesn't wrap system-wide jobs)"))
+		return recommended
+	}
+
+	r.Blank()
+	r.Printf("      %s\n", r.Muted(systemWideWrapRefusal(c.File).Error()+"."))
+	if patternUsable {
+		r.Printf("      %s %s\n", r.Accent("[p] pattern"), r.Muted("recommended · no changes to your setup"))
+		r.Printf("          %s\n", r.Muted("watch for: "+pattern))
+		r.Printf("      %s\n", r.Accent("[k] wake only"))
+	} else {
+		r.Printf("      %s %s\n", r.Muted("[p] pattern"), r.Muted("unavailable"))
+		r.Printf("          %s\n", r.Muted(patternRefusal(pattern)))
+		r.Printf("      %s %s\n", r.Accent("[k] wake only"), r.Muted("recommended"))
+	}
+	r.Printf("          %s\n", r.Muted(
+		"wake the machine for it and hold briefly; the job isn't watched,"))
+	r.Printf("          %s\n", r.Muted(
+		"so the hold is a fixed window rather than its real runtime"))
+	r.Printf("      %s\n", r.Accent("[s] skip"))
+	r.Blank()
+
+	for {
+		fmt.Fprintf(os.Stdout, "      choice [p/k/s]: ")
+		line, err := readLine()
+		if err != nil {
+			return actionSkip
+		}
+		switch strings.ToLower(strings.TrimSpace(line)) {
+		case "":
+			return recommended
+		case "p", "pattern":
+			if !patternUsable {
+				r.Printf("      %s\n", r.Warn(patternRefusal(pattern)))
+				continue
+			}
+			return actionPattern
+		case "k", "wake":
+			return actionWakeOnly
+		case "w", "wrap":
+			r.Printf("      %s\n", r.Warn(systemWideWrapRefusal(c.File).Error()))
+			continue
+		case "s", "skip", "n", "no":
+			return actionSkip
+		}
+		r.Printf("      %s\n", r.Muted("please answer p, k, or s"))
+	}
+}
+
+// systemWideWrapRefusal says why a system-wide job is never wrapped. Shared
+// by the prompt, the registration and the plist writer, so all three refuse
+// in the same words.
+func systemWideWrapRefusal(path string) error {
+	who := "in every user's session"
+	if strings.HasPrefix(filepath.Clean(path), "/Library/LaunchDaemons/") {
+		who = "as root"
+	}
+	return fmt.Errorf("%s runs %s, so goguma won't wrap it: the wrapper lives in your "+
+		"home folder, and anything running as you could change what it runs", filepath.Base(path), who)
 }
 
 // wrapCommand builds the wrapped command line for a candidate.
@@ -605,6 +694,12 @@ func registerCandidate(ctx *Context, c scan.Candidate, action importAction) erro
 		Enabled:   true,
 		CreatedAt: time.Now(),
 	}
+	// Checked before anything is registered, not left to the plist writer:
+	// registering first would leave a mark-detected job that never reports.
+	if action == actionWrap && c.SystemWide {
+		return systemWideWrapRefusal(c.File)
+	}
+
 	switch action {
 	case actionWrap:
 		job.Detection = model.DetectMark

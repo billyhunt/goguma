@@ -9,8 +9,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/junnam586/goguma/internal/scan"
 )
 
 // applyLaunchdWrap puts the wrapper into a launchd job's plist and reloads it.
@@ -31,8 +34,9 @@ func applyLaunchdWrap(ctx *Context, plistPath, label, oldCommand, markPath, slug
 		return fmt.Errorf("this job has no plist on disk to edit")
 	}
 
-	// Where the plist lives decides both how it is written and which launchd
-	// domain owns the job. All three locations are handled; see plistScope.
+	// Where the plist lives decides whether goguma will touch it at all, and
+	// which launchd domain owns the job. Only your own agents qualify; see
+	// plistScope.
 	scope, err := scopeOf(plistPath)
 	if err != nil {
 		return err
@@ -69,7 +73,7 @@ func applyLaunchdWrap(ctx *Context, plistPath, label, oldCommand, markPath, slug
 		return err
 	}
 
-	if err := scope.edit(plistPath, markPath, slug); err != nil {
+	if err := insertWrapper(plistPath, markPath, slug); err != nil {
 		scope.restore(backup, plistPath)
 		return fmt.Errorf("couldn't edit %s (it was put back as it was): %w", filepath.Base(plistPath), err)
 	}
@@ -178,79 +182,42 @@ func plistBuddy(path, command string) error {
 	return nil
 }
 
-// plistScope is where a plist lives, which decides two things at once: whether
-// writing it needs root, and which launchd domain the job belongs to.
+// plistScope is the launchd domain a wrappable plist belongs to.
 //
-//	~/Library/LaunchAgents    yours          gui/<uid>    no root
-//	/Library/LaunchAgents     all users      gui/<uid>    root to write
-//	/Library/LaunchDaemons    the system     system       root to write and load
+// Only one of the three locations goguma scans qualifies:
 //
-// Getting the domain wrong is not a small mistake. Bootstrapping a daemon into
-// `gui/<uid>` fails, and doing it the other way round would load a user agent
-// as root. Both are decided here, from the path, rather than assumed.
+//	~/Library/LaunchAgents    yours          gui/<uid>    wrapped
+//	/Library/LaunchAgents     all users      gui/<uid>    never wrapped
+//	/Library/LaunchDaemons    the system     system       never wrapped
+//
+// The other two used to be wrapped through sudo. The edit itself was careful,
+// and it still produced a job running as root, or in other people's sessions,
+// whose first argument was ~/.local/bin/goguma-mark: a file any program
+// running as the user can replace. The care was in the wrong place. `import`
+// no longer offers it (see chooseSystemWideAction), and this refuses it again
+// in case anything else ever asks.
 type plistScope struct {
-	domain    string
-	needsRoot bool
+	domain string
 }
 
 func scopeOf(path string) (plistScope, error) {
+	if scan.SystemWidePlist(path) {
+		return plistScope{}, systemWideWrapRefusal(path)
+	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return plistScope{}, err
 	}
-	gui := "gui/" + strconv.Itoa(os.Getuid())
-	switch {
-	case strings.HasPrefix(path, filepath.Join(home, "Library", "LaunchAgents")+string(os.PathSeparator)):
-		return plistScope{domain: gui}, nil
-	case strings.HasPrefix(path, "/Library/LaunchAgents/"):
-		return plistScope{domain: gui, needsRoot: true}, nil
-	case strings.HasPrefix(path, "/Library/LaunchDaemons/"):
-		return plistScope{domain: "system", needsRoot: true}, nil
+	agents := filepath.Join(home, "Library", "LaunchAgents") + string(os.PathSeparator)
+	if strings.HasPrefix(filepath.Clean(path), agents) {
+		return plistScope{domain: guiDomain()}, nil
 	}
 	return plistScope{}, fmt.Errorf("%s isn't in a launchd directory goguma edits", path)
 }
 
-// edit applies the wrapper, through sudo when the file is root-owned.
-//
-// The root case is not a second implementation. The plist is copied to a
-// temporary file, wrapped there with exactly the code the unprivileged path
-// uses, validated, and only then installed back over the original. So the
-// edit itself is never performed as root, and a failure halfway leaves the
-// real file untouched rather than half-written.
-func (s plistScope) edit(path, markPath, slug string) error {
-	if !s.needsRoot {
-		return insertWrapper(path, markPath, slug)
-	}
-
-	tmp, err := os.CreateTemp("", "goguma-plist-*.plist")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	tmp.Close()
-	defer os.Remove(tmpName)
-
-	original, err := os.ReadFile(path)
-	if err != nil {
-		return err
-	}
-	if err := os.WriteFile(tmpName, original, 0o644); err != nil {
-		return err
-	}
-	if err := insertWrapper(tmpName, markPath, slug); err != nil {
-		return err
-	}
-	if out, lerr := exec.Command("plutil", "-lint", tmpName).CombinedOutput(); lerr != nil {
-		return fmt.Errorf("the edited copy didn't validate, so nothing was installed: %s", bytes.TrimSpace(out))
-	}
-	return sudoInstall(tmpName, path)
-}
+func guiDomain() string { return "gui/" + strconv.Itoa(os.Getuid()) }
 
 func (s plistScope) restore(backup, path string) {
-	if s.needsRoot {
-		_ = sudoInstall(backup, path)
-		return
-	}
 	if b, err := os.ReadFile(backup); err == nil {
 		_ = os.WriteFile(path, b, 0o644)
 	}
@@ -261,18 +228,11 @@ func (s plistScope) restore(backup, path string) {
 // bootout on a job that is not loaded is an error and an expected one, so it
 // is not checked; bootstrap is the step that has to succeed.
 func (s plistScope) reload(path, label string) error {
-	run := func(args ...string) *exec.Cmd { return exec.Command("launchctl", args...) }
-	if s.needsRoot {
-		run = func(args ...string) *exec.Cmd {
-			return exec.Command("sudo", append([]string{"launchctl"}, args...)...)
-		}
-	}
-
-	boot := run("bootout", s.domain+"/"+label)
+	boot := exec.Command("launchctl", "bootout", s.domain+"/"+label)
 	boot.Stdin, boot.Stdout, boot.Stderr = os.Stdin, os.Stdout, os.Stderr
 	_ = boot.Run()
 
-	cmd := run("bootstrap", s.domain, path)
+	cmd := exec.Command("launchctl", "bootstrap", s.domain, path)
 	cmd.Stdin, cmd.Stdout = os.Stdin, os.Stdout
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -291,24 +251,18 @@ func (s plistScope) reload(path, label string) error {
 	return nil
 }
 
-// sudoInstall puts src over dst as root, preserving dst's mode and owner the
-// way `install` does.
-func sudoInstall(src, dst string) error {
-	cmd := exec.Command("sudo", "install", "-m", "0644", "-o", "root", "-g", "wheel", src, dst)
-	cmd.Stdin, cmd.Stdout = os.Stdin, os.Stdout
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		if stderr.Len() > 0 {
-			return fmt.Errorf("%s", bytes.TrimSpace(stderr.Bytes()))
-		}
-		return err
-	}
-	return nil
+// loaded reports whether launchd currently knows the job, which is what
+// decides whether a changed plist needs a reload to take effect.
+func (s plistScope) loaded(label string) bool {
+	return exec.Command("launchctl", "print", s.domain+"/"+label).Run() == nil
+}
+
+func launchdBackupDir(ctx *Context) string {
+	return filepath.Join(ctx.Layout.StateDir, "launchd-backup")
 }
 
 func backUpPlist(ctx *Context, path, label string) (string, error) {
-	dir := filepath.Join(ctx.Layout.StateDir, "launchd-backup")
+	dir := launchdBackupDir(ctx)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
@@ -323,9 +277,242 @@ func backUpPlist(ctx *Context, path, label string) (string, error) {
 	return dest, nil
 }
 
-// needsRootToWrap reports whether wrapping this plist will ask for a password,
-// so the prompt can say so before the user chooses rather than after.
-func needsRootToWrap(path string) bool {
-	scope, err := scopeOf(path)
-	return err == nil && scope.needsRoot
+// launchdUnwrap is one plist goguma wrapped, and what to put back.
+type launchdUnwrap struct {
+	path, label string
+	// args is ProgramArguments as it was before the wrap, or nil when the
+	// plist had none and goguma built the array itself.
+	args []string
+	// program is the Program key to put back, when the plist had one.
+	program    string
+	hasProgram bool
+}
+
+// planLaunchdRestore finds every launchd job wrapped with markPath, sorted
+// into the ones uninstall can put back and the ones it can't.
+func planLaunchdRestore(ctx *Context, markPath string) ([]launchdUnwrap, []stuckWrap) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil, []stuckWrap{{
+			where: "~/Library/LaunchAgents",
+			why:   "couldn't find your home folder, so goguma can't tell which of your jobs it wrapped",
+			fix:   "check that $HOME is set, then run goguma uninstall again",
+		}}
+	}
+	return findLaunchdWraps(ctx, markPath,
+		filepath.Join(home, "Library", "LaunchAgents"),
+		[]string{"/Library/LaunchAgents", "/Library/LaunchDaemons"})
+}
+
+// findLaunchdWraps is planLaunchdRestore with the directories named, so a
+// test can point it somewhere harmless.
+//
+// A plist is goguma's when its bytes contain the wrapper's path, which holds
+// for XML and binary plists alike. It is only put back when it is still in
+// exactly the shape insertWrapper leaves: anything else means somebody has
+// edited it since, and guessing at their intent is how a job gets broken.
+// System-wide plists are always reported, never touched: putting them back
+// needs root, and wraps there only exist from before goguma stopped making
+// them.
+func findLaunchdWraps(ctx *Context, markPath, userDir string, systemDirs []string) ([]launchdUnwrap, []stuckWrap) {
+	var restorable []launchdUnwrap
+	var stuck []stuckWrap
+
+	files, _ := filepath.Glob(filepath.Join(userDir, "*.plist"))
+	for _, f := range files {
+		if !mentions(f, markPath) {
+			continue
+		}
+		u, why := planPlistUnwrap(ctx, f, markPath)
+		if why != "" {
+			stuck = append(stuck, stuckWrap{where: f, why: why, fix: userPlistFix(ctx, f, markPath)})
+			continue
+		}
+		restorable = append(restorable, u)
+	}
+
+	for _, dir := range systemDirs {
+		files, _ := filepath.Glob(filepath.Join(dir, "*.plist"))
+		for _, f := range files {
+			if !mentions(f, markPath) {
+				continue
+			}
+			stuck = append(stuck, stuckWrap{
+				where: f,
+				why: "goguma wrapped this system-wide job before it stopped doing that, " +
+					"and putting it back needs root",
+				fix: systemPlistFix(ctx, f, markPath),
+			})
+		}
+	}
+	return restorable, stuck
+}
+
+func mentions(path, markPath string) bool {
+	b, err := os.ReadFile(path)
+	return err == nil && bytes.Contains(b, []byte(markPath))
+}
+
+// planPlistUnwrap works out how to undo insertWrapper on one plist, or says
+// why it can't be done safely.
+//
+// Without a Program key the inverse is exact and needs nothing else: drop the
+// two entries goguma put at the front of ProgramArguments. With one it is not,
+// because the wrap overwrote Program and only goguma's backup remembers what
+// it said, so the backup has to exist and has to agree with what is in the
+// plist now.
+func planPlistUnwrap(ctx *Context, path, markPath string) (launchdUnwrap, string) {
+	if err := exec.Command("plutil", "-lint", path).Run(); err != nil {
+		return launchdUnwrap{}, "it no longer reads as a plist"
+	}
+	args, err := programArguments(path)
+	if err != nil {
+		return launchdUnwrap{}, err.Error()
+	}
+	program, hasProgram := programKey(path)
+	edited := "it has been changed since goguma wrapped it"
+	if len(args) < 3 || args[0] != markPath || !isSlug(args[1]) || (hasProgram && program != markPath) {
+		return launchdUnwrap{}, edited
+	}
+
+	u := launchdUnwrap{path: path, label: plistLabel(path)}
+	if !hasProgram {
+		u.args = args[2:]
+		return u, ""
+	}
+
+	backup := filepath.Join(launchdBackupDir(ctx), u.label+".plist")
+	original, hadProgram := programKey(backup)
+	if !hadProgram {
+		return launchdUnwrap{}, "launchd starts it through Program, and goguma's copy of " +
+			"the original Program (" + backup + ") is missing"
+	}
+	before, err := programArguments(backup)
+	if err != nil {
+		return launchdUnwrap{}, err.Error()
+	}
+	switch {
+	case len(before) > 0 && slices.Equal(before, args[2:]):
+		u.args = before
+	case len(before) == 0 && len(args) == 3 && args[2] == original:
+		u.args = nil
+	default:
+		return launchdUnwrap{}, edited
+	}
+	u.program, u.hasProgram = original, true
+	return u, ""
+}
+
+// restoreLaunchdWrap undoes one wrap, with the same care the wrap was made
+// with: a copy first, the result linted and read back, and the copy put back
+// if either check fails.
+//
+// The job is reloaded only if launchd has it loaded. A job that was disabled
+// or never bootstrapped is left that way; changing that is not uninstall's
+// business.
+func restoreLaunchdWrap(ctx *Context, u launchdUnwrap) error {
+	current, err := os.ReadFile(u.path)
+	if err != nil {
+		return err
+	}
+	dir := launchdBackupDir(ctx)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	// A name of its own, so the backup of the original that the wrap made is
+	// never overwritten with the wrapped version.
+	saved := filepath.Join(dir, u.label+".before-uninstall.plist")
+	if err := os.WriteFile(saved, current, 0o600); err != nil {
+		return fmt.Errorf("couldn't save a backup to %s, so nothing was changed: %w", saved, err)
+	}
+	scope := plistScope{domain: guiDomain()}
+
+	if err := removeWrapper(u); err != nil {
+		scope.restore(saved, u.path)
+		return fmt.Errorf("couldn't edit %s (it was put back as it was): %w", filepath.Base(u.path), err)
+	}
+	if out, lerr := exec.Command("plutil", "-lint", u.path).CombinedOutput(); lerr != nil {
+		scope.restore(saved, u.path)
+		return fmt.Errorf("the edited plist didn't validate, so it was put back: %s", bytes.TrimSpace(out))
+	}
+
+	// Read back rather than trust the edit.
+	after, err := programArguments(u.path)
+	program, hasProgram := programKey(u.path)
+	if err != nil || !slices.Equal(after, u.args) || hasProgram != u.hasProgram ||
+		(u.hasProgram && program != u.program) {
+		scope.restore(saved, u.path)
+		return fmt.Errorf("the change didn't take, so %s was put back as it was", filepath.Base(u.path))
+	}
+
+	if scope.loaded(u.label) {
+		if err := scope.reload(u.path, u.label); err != nil {
+			scope.restore(saved, u.path)
+			_ = scope.reload(u.path, u.label)
+			return fmt.Errorf("couldn't reload the job (the plist was put back): %w", err)
+		}
+	}
+	return nil
+}
+
+// removeWrapper is insertWrapper run backwards.
+func removeWrapper(u launchdUnwrap) error {
+	if u.args == nil {
+		if err := plistBuddy(u.path, "Delete :ProgramArguments"); err != nil {
+			return err
+		}
+	} else {
+		// Index 0 twice: the first delete moves the job name into its place.
+		for range 2 {
+			if err := plistBuddy(u.path, "Delete :ProgramArguments:0"); err != nil {
+				return err
+			}
+		}
+	}
+	if u.hasProgram {
+		return plistBuddy(u.path, "Set :Program "+u.program)
+	}
+	return nil
+}
+
+// plistLabel is the job's label, or the file name when it has none, which is
+// how the scan names it and so how its backup was named.
+func plistLabel(path string) string {
+	out, err := exec.Command("plutil", "-extract", "Label", "raw", "-o", "-", path).Output()
+	if label := strings.TrimSpace(string(out)); err == nil && label != "" {
+		return label
+	}
+	return strings.TrimSuffix(filepath.Base(path), ".plist")
+}
+
+// userPlistFix says how to put back a plist uninstall would not touch.
+func userPlistFix(ctx *Context, path, markPath string) string {
+	label := plistLabel(path)
+	backup := filepath.Join(launchdBackupDir(ctx), label+".plist")
+	reload := fmt.Sprintf("launchctl bootout %s/%s; launchctl bootstrap %s %q",
+		guiDomain(), label, guiDomain(), path)
+	if _, err := os.Stat(backup); err == nil {
+		return fmt.Sprintf("if you haven't changed the job since, put goguma's copy back with "+
+			"cp %q %q && %s, then run goguma uninstall again", backup, path, reload)
+	}
+	return fmt.Sprintf("take %q and the job name off the front of ProgramArguments in %s "+
+		"(and point Program back at the job), reload it with %s, then run goguma uninstall again",
+		markPath, path, reload)
+}
+
+// systemPlistFix is the same advice for a plist only root can write.
+func systemPlistFix(ctx *Context, path, markPath string) string {
+	label := plistLabel(path)
+	backup := filepath.Join(launchdBackupDir(ctx), label+".plist")
+	reload := fmt.Sprintf("sudo launchctl bootout system/%s; sudo launchctl bootstrap system %q", label, path)
+	if strings.HasPrefix(filepath.Clean(path), "/Library/LaunchAgents/") {
+		reload = "log out and back in"
+	}
+	if _, err := os.Stat(backup); err == nil {
+		return fmt.Sprintf("if you haven't changed the job since, put goguma's copy back with "+
+			"sudo cp %q %q, then %s, and run goguma uninstall again", backup, path, reload)
+	}
+	return fmt.Sprintf("with sudo, take %q and the job name off the front of ProgramArguments in %s "+
+		"(and point Program back at the job), then %s, and run goguma uninstall again",
+		markPath, path, reload)
 }
