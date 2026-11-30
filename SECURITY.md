@@ -14,12 +14,31 @@ take it on trust.
 
 ## Nothing about you leaves your machine
 
-Two pieces of code in goguma can open a network connection, and neither one
-sends anything about you.
+Two pieces of code in goguma can open a network connection. One sends nothing
+about you. The other sends a short report to an address you chose, and only if
+you chose one.
 
 [`internal/daemon/webhook.go`](internal/daemon/webhook.go) returns immediately
 unless you have set `webhook_url` yourself, and there is no default value, so
-on a machine nobody has configured it never runs.
+on a machine nobody has configured it never runs. Once you set it, it posts
+only when something went wrong (a job overran, a wake failed, a job was never
+seen, a safety cutout fired), as JSON with exactly these fields:
+
+| Field | What it holds |
+|---|---|
+| `event` | what kind of problem it was |
+| `job` | the job's name, when the problem was about a job |
+| `outcome` | how the run ended, when there was a run |
+| `message` | one sentence describing what happened |
+| `duration` | how long the run took, when there was a run |
+| `at` | when it happened |
+| `host` | this Mac's name, as the operating system reports it |
+
+Nothing else goes in it: not the job's command, not its schedule, not your
+sleep history. The Mac's name is there so a webhook shared by several machines
+says which one it is about; it often contains your own name (as in "Your
+Name's MacBook Pro"), so it is worth knowing before you point the webhook at a
+shared channel.
 
 [`internal/advisory`](internal/advisory) can fetch a static file from
 getgoguma.com once a day, to say that a bug has been found or a fix is out. It
@@ -61,6 +80,10 @@ with `jobs.json` written `0600`, in
 
 Blocking sleep and setting a wake alarm both need root. Everything else
 doesn't, so everything else runs as you.
+
+That includes the jobs goguma wraps. It never puts anything of its own into a
+job that runs as root, or in other people's sessions; see
+[What it writes](#what-it-writes).
 
 The privileged part is `goguma-helper`, and it answers exactly six messages:
 
@@ -183,6 +206,16 @@ crontab; accepting it for a launchd job rewrites that job's plist and reloads
 it. `goguma import` with no flags only reports, and answering no to a job
 leaves it alone.
 
+**Only your own jobs are ever wrapped**: your crontab, and the agents in your
+own `~/Library/LaunchAgents`. Jobs in `/Library/LaunchDaemons` (which run as
+root) and `/Library/LaunchAgents` (which run in every user's session) are still
+found and still woken for, but goguma offers them only a pattern or a fixed
+wake window, and the plist writer refuses them even if asked. The wrapper is
+`~/.local/bin/goguma-mark`, a file you own, so a root job running it would run,
+as root, whatever any program running as you last put there. Earlier versions
+did wrap them, through `sudo`, and that was a way for anything running as you
+to become root.
+
 Both writers work the same way, and both assume they will get it wrong:
 
 - the original is copied first, to `crontab.backup` or to `launchd-backup/`
@@ -200,6 +233,19 @@ tests beside them.
 Nothing else writes outside `~/Library/Application Support/goguma`. The
 background service adopts jobs it finds by recording them in its own list, and
 never by editing the scheduler it found them in.
+
+**Uninstalling puts every wrap back first.** `goguma uninstall` finds each
+crontab line and each of your launchd plists that runs the `goguma-mark` it is
+about to delete, and puts the job back as it was, with the same care as the
+wrap: the wrapped version is copied to `crontab.before-uninstall` or
+`launchd-backup/<label>.before-uninstall.plist` first, the result is linted and
+read back, and a job that launchd has loaded is reloaded. It only undoes a wrap
+that is still exactly the shape goguma wrote. If one has been changed since,
+can't be read, or sits in a system-wide folder (from before goguma stopped
+wrapping those) and so needs root, uninstall removes nothing, lists each such
+job with how to fix it, and exits with an error. goguma-mark stays in place
+until then, so those jobs keep running rather than failing with "command not
+found".
 
 **It also puts the machine back to sleep**, which is a change to the machine's
 state rather than to a file, and worth naming here for the same reason.
@@ -223,19 +269,38 @@ of them is a reason not to sleep.
 `goguma install` prints what it is about to do, and `--dry-run` prints it
 without doing it. The password prompt is macOS's own `sudo`, in your terminal.
 
-**It checks the helper before installing it.** Before anything runs as root,
-`codesign --verify --strict` is run against the exact binary about to be
-copied, and the identity that signed it is printed. A binary altered after it
-was signed fails that check and the install stops. This is the one line in the
-output that a tampered copy couldn't produce, because it is macOS reading the
-bytes rather than goguma describing itself.
+**It checks the helper it is actually installing.** The helper is first copied,
+as root, into a staging folder beside its destination in `/usr/local/libexec`,
+and every check runs on that copy, which only root can change. goguma refuses
+to stage it at all unless that folder, and every folder above it, is owned by
+root and writable by nobody else. Then `codesign --verify --strict` is run on
+the staged copy, and the identity that signed it is printed. A binary altered
+after it was signed fails that check and the install stops. The verified copy
+is then renamed into place, so the file that runs as root is the file that was
+checked; the copy you downloaded is never read again after the check, and
+swapping it partway through changes nothing. All of this is inside the one
+password prompt the install already asked for.
+
+**A released helper has to be signed with a Developer ID.** The check is
+codesign's own: the signature has to chain to Apple's Developer ID
+certificate authority, not merely carry a name that looks like one. A helper
+with an ad-hoc signature, which is what any build from source has and what any
+swapped-in binary can be given in one command, is refused unless you say it is
+your own build with `goguma install --allow-adhoc-helper`. It isn't pinned to
+one team, because a fork that signs its own releases signs them with its own.
+The same check runs on the downloaded copy before the password prompt, so a
+helper that would be refused is refused before you type anything; that early
+look is for your benefit, and the check on the staged copy is the one that
+lets it in.
+
 The app opens Terminal for this rather than asking inside a window of its own,
 because a program asking for your password in its own text field is the shape
 of a phishing prompt, and it is a habit worth not teaching.
 
-`goguma uninstall` removes the background service, the helper and the binaries. Your
-jobs, config and run history are kept, so reinstalling picks up where you left
-off. Add `--purge` to delete those too.
+`goguma uninstall` puts back every job goguma wrapped (see
+[What it writes](#what-it-writes)), then removes the background service, the
+helper and the binaries. Your jobs, config and run history are kept, so
+reinstalling picks up where you left off. Add `--purge` to delete those too.
 
 ## Who made this
 
