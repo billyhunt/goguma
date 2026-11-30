@@ -21,7 +21,7 @@ import (
 var cmdInstall = &Command{
 	Name:    "install",
 	Summary: "install and start the background services",
-	Usage: `goguma install [--no-helper] [--dry-run]
+	Usage: `goguma install [--no-helper] [--allow-adhoc-helper] [--dry-run]
 
 Installs the binaries, registers the background service so it starts at login,
 and installs the privileged helper.
@@ -30,11 +30,19 @@ The helper is a separate root service that does exactly two things: block
 sleep, and register a wake with the OS. All scheduling and policy stays in the
 unprivileged background service. Installing it requires your password once.
 
-  --no-helper   skip the privileged helper. goguma will still hold sleep
-                off with the lid OPEN, but can't hold a lid-closed machine
-                awake, and can't schedule OS wakes, which is most of what
-                it is for.
-  --dry-run     print the steps without doing anything`,
+The helper is copied into a root-owned folder first, and its signature is
+checked there, on the copy that will actually run as root. A released helper
+must be signed with a Developer ID; anything else is refused unless you say
+you built it yourself.
+
+  --no-helper            skip the privileged helper. goguma will still hold
+                         sleep off with the lid OPEN, but can't hold a
+                         lid-closed machine awake, and can't schedule OS
+                         wakes, which is most of what it is for.
+  --allow-adhoc-helper   install a helper with no Developer ID behind it,
+                         which is what a build from source has. Only for a
+                         helper you built yourself.
+  --dry-run              print the steps without doing anything`,
 	Run: runInstall,
 }
 
@@ -43,6 +51,7 @@ func runInstall(ctx *Context, args []string) error {
 	fs.SetOutput(os.Stderr)
 	noHelper := fs.Bool("no-helper", false, "skip the privileged helper")
 	dryRun := fs.Bool("dry-run", false, "print steps only")
+	allowAdHoc := fs.Bool("allow-adhoc-helper", false, "install a helper you built yourself")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -53,7 +62,7 @@ func runInstall(ctx *Context, args []string) error {
 		return fmt.Errorf("preparing %s: %w", l.StateDir, err)
 	}
 
-	plan, err := install.BuildPlan(l, !*noHelper)
+	plan, err := install.BuildPlan(l, !*noHelper, *allowAdHoc)
 	if err != nil {
 		return err
 	}
@@ -121,7 +130,7 @@ func runInstall(ctx *Context, args []string) error {
 		// Everything else printed here is the tool describing itself. This is
 		// the operating system describing the actual bytes, and it is the only
 		// line on the screen that a tampered build could not produce.
-		if err := reportHelperSignature(r); err != nil {
+		if err := reportHelperSignature(r, l, *allowAdHoc); err != nil {
 			return err
 		}
 		r.Blank()
@@ -634,22 +643,23 @@ func pluralSteps(n int) string {
 // print just as convincingly. `codesign --verify` is the operating system
 // reading the actual bytes, and a binary altered after signing fails it.
 //
-// A missing or unrunnable `codesign` prints nothing rather than claiming
-// anything, because "we could not check" and "we checked and it is fine" must
-// never look the same.
-func reportHelperSignature(r *render.Renderer) error {
-	src, err := install.HelperSource()
+// This is the early look, before the password prompt, so a helper that would
+// be refused is refused before anyone types a password for it. It reads a
+// file the user can rewrite, so it is not what lets the helper in: the
+// install step checks again, with the same rules, on the root-owned copy it
+// is about to move into place.
+func reportHelperSignature(r *render.Renderer, l paths.Layout, allowAdHoc bool) error {
+	src, err := install.HelperSource(l)
 	if err != nil {
 		// Nothing to verify yet; BuildPlan already failed for this reason if
 		// it mattered.
 		return nil
 	}
-	sig, err := install.VerifyHelper(src)
+	sig, err := install.VerifyHelper(src, allowAdHoc)
 	if err != nil {
 		// Returned, not printed. The dispatcher renders whatever comes back,
 		// so printing here as well put the same failure on screen twice.
-		return fmt.Errorf(
-			"%w\n  refusing to install it as root; download goguma again from the releases page", err)
+		return err
 	}
 	if desc := sig.Describe(); desc != "" {
 		r.Blank()

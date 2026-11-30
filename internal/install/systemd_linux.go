@@ -65,7 +65,10 @@ WantedBy=multi-user.target
 }
 
 // BuildPlan assembles the install steps for Linux.
-func BuildPlan(l paths.Layout, withHelper bool) (*Plan, error) {
+//
+// The third argument is macOS's opt-in for a helper with no Developer ID.
+// Linux has no code signing to apply it to, so it changes nothing here.
+func BuildPlan(l paths.Layout, withHelper, _ bool) (*Plan, error) {
 	cliSrc, err := findBinary("goguma")
 	if err != nil {
 		return nil, err

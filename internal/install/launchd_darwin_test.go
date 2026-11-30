@@ -2,7 +2,10 @@ package install
 
 import (
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -135,5 +138,139 @@ func TestPlistsSurviveAwkwardPaths(t *testing.T) {
 					"cannot load: %v: %s", err, out)
 			}
 		})
+	}
+}
+
+// fakeStager is helperStager with root replaced by the test's own user, so
+// the real install sequence runs end to end in a temporary folder. Ownership
+// flags are dropped because only root can give files away; the rootOnly check
+// is recorded rather than enforced, because nothing a test creates is root's.
+type fakeStager struct {
+	verified []string
+	checked  []string
+	commands [][]string
+	// afterVerify is how many root commands had run when verify was called.
+	afterVerify int
+}
+
+func (f *fakeStager) stager(t *testing.T, verify func(path string) error) helperStager {
+	return helperStager{
+		root: func(args ...string) error {
+			f.commands = append(f.commands, args)
+			var kept []string
+			for i := 0; i < len(args); i++ {
+				if args[i] == "-o" || args[i] == "-g" {
+					i++
+					continue
+				}
+				kept = append(kept, args[i])
+			}
+			out, err := exec.Command(kept[0], kept[1:]...).CombinedOutput()
+			if err != nil {
+				t.Logf("%v: %s", kept, out)
+			}
+			return err
+		},
+		verify: func(path string) error {
+			f.verified = append(f.verified, path)
+			f.afterVerify = len(f.commands)
+			return verify(path)
+		},
+		rootOnly: func(path string) error {
+			f.checked = append(f.checked, path)
+			return nil
+		},
+	}
+}
+
+// The helper is verified as the root-owned staged copy and never as the
+// source, and the source is never read again once that check has passed.
+//
+// This used to verify the source, in a folder the user can write to, and then
+// copy it in with sudo. Anything running as the user could swap the file in
+// between, and the user's own password installed the swap as root. Here the
+// source is swapped at the worst possible moment, during verification, and
+// what lands must still be the bytes that were verified.
+func TestHelperIsVerifiedAsTheStagedCopyNeverTheSource(t *testing.T) {
+	src := filepath.Join(t.TempDir(), "goguma-helper")
+	if err := os.WriteFile(src, []byte("the real helper"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	libexec := filepath.Join(t.TempDir(), "libexec")
+	dst := filepath.Join(libexec, "goguma-helper")
+
+	var f fakeStager
+	err := f.stager(t, func(path string) error {
+		if b, _ := os.ReadFile(path); string(b) != "the real helper" {
+			t.Errorf("verified %q, not what was offered", b)
+		}
+		return os.WriteFile(src, []byte("swapped in after the check"), 0o755)
+	}).install(src, dst)
+	if err != nil {
+		t.Fatalf("install: %v", err)
+	}
+
+	staged := filepath.Join(libexec, ".goguma-helper.staging", "goguma-helper")
+	if len(f.verified) != 1 || f.verified[0] != staged {
+		t.Errorf("verified %v, want only the staged copy %s", f.verified, staged)
+	}
+	if b, _ := os.ReadFile(dst); string(b) != "the real helper" {
+		t.Errorf("installed %q, not the bytes that were verified", b)
+	}
+	for _, cmd := range f.commands[f.afterVerify:] {
+		if slices.Contains(cmd, src) {
+			t.Errorf("the source was used after verification: %v", cmd)
+		}
+	}
+	// The folder is checked before root writes into it, and the staged copy
+	// before it is verified.
+	if len(f.checked) != 2 || f.checked[0] != libexec || f.checked[1] != staged {
+		t.Errorf("ownership checked on %v, want %s then %s", f.checked, libexec, staged)
+	}
+	if _, err := os.Stat(filepath.Dir(staged)); !os.IsNotExist(err) {
+		t.Error("the staging folder was left behind")
+	}
+}
+
+// A helper that fails the policy never reaches its destination, and an
+// existing helper there is left exactly as it was.
+func TestARefusedHelperIsNeverPutInPlace(t *testing.T) {
+	src := filepath.Join(t.TempDir(), "goguma-helper")
+	if err := os.WriteFile(src, []byte("ad-hoc"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	libexec := t.TempDir()
+	dst := filepath.Join(libexec, "goguma-helper")
+	if err := os.WriteFile(dst, []byte("the old helper"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var f fakeStager
+	err := f.stager(t, func(string) error {
+		return helperPolicy(Signature{Valid: true, AdHoc: true}, nil, src, false)
+	}).install(src, dst)
+	if err == nil {
+		t.Fatal("a refused helper was installed")
+	}
+	if b, _ := os.ReadFile(dst); string(b) != "the old helper" {
+		t.Errorf("the installed helper was replaced with %q", b)
+	}
+	if _, err := os.Stat(filepath.Join(libexec, ".goguma-helper.staging")); !os.IsNotExist(err) {
+		t.Error("the refused copy was left in the staging folder")
+	}
+}
+
+// rootOnly is what makes the staged copy a path the user can't change, so it
+// has to refuse anything the user owns, anything another user could write,
+// and a symbolic link it would otherwise follow somewhere unchecked.
+func TestRootOnlyRefusesAnythingTheUserCouldChange(t *testing.T) {
+	if err := rootOnly(t.TempDir()); err == nil {
+		t.Error("a folder the user owns was accepted")
+	}
+	if err := rootOnly("/tmp"); err == nil {
+		t.Error("/tmp, a symbolic link to a world-writable folder, was accepted")
+	}
+	if err := rootOnly("/usr/bin"); err != nil {
+		t.Errorf("/usr/bin is root's all the way up and was refused: %v", err)
 	}
 }
