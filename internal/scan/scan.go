@@ -59,6 +59,15 @@ type Entry struct {
 	// automation and are not ours to manage.
 	SystemOwned bool
 
+	// SystemWide marks a launchd job defined in /Library/LaunchDaemons or
+	// /Library/LaunchAgents: it runs as root, or in every user's session.
+	//
+	// Such a job is still scanned and still woken for, but it is never
+	// Wrappable. The wrapper lives in the user's home folder, so a system-wide
+	// job running it would hand root (or another user's session) to anything
+	// that can rewrite one file the user owns.
+	SystemWide bool
+
 	// LastRun and NextRun are the scheduler's own records, when it keeps
 	// them. Most schedulers do not: cron keeps nothing, launchd exposes
 	// nothing useful. Application schedulers frequently do, and when
@@ -73,7 +82,8 @@ type Entry struct {
 	// False for application schedulers, which invoke their jobs internally:
 	// there is no crontab line to edit and often no distinct process to match
 	// either. Offering the wrapper for such a job would be advice the user
-	// cannot act on.
+	// cannot act on. False for SystemWide jobs too, for the reason given
+	// there.
 	Wrappable bool
 
 	// Dialect is the syntax this entry's Schedule is written in.

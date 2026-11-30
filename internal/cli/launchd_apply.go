@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/junnam586/goguma/internal/scan"
 )
 
 // applyLaunchdWrap puts the wrapper into a launchd job's plist and reloads it.
@@ -31,8 +33,9 @@ func applyLaunchdWrap(ctx *Context, plistPath, label, oldCommand, markPath, slug
 		return fmt.Errorf("this job has no plist on disk to edit")
 	}
 
-	// Where the plist lives decides both how it is written and which launchd
-	// domain owns the job. All three locations are handled; see plistScope.
+	// Where the plist lives decides whether goguma will touch it at all, and
+	// which launchd domain owns the job. Only your own agents qualify; see
+	// plistScope.
 	scope, err := scopeOf(plistPath)
 	if err != nil {
 		return err
@@ -69,7 +72,7 @@ func applyLaunchdWrap(ctx *Context, plistPath, label, oldCommand, markPath, slug
 		return err
 	}
 
-	if err := scope.edit(plistPath, markPath, slug); err != nil {
+	if err := insertWrapper(plistPath, markPath, slug); err != nil {
 		scope.restore(backup, plistPath)
 		return fmt.Errorf("couldn't edit %s (it was put back as it was): %w", filepath.Base(plistPath), err)
 	}
@@ -178,79 +181,42 @@ func plistBuddy(path, command string) error {
 	return nil
 }
 
-// plistScope is where a plist lives, which decides two things at once: whether
-// writing it needs root, and which launchd domain the job belongs to.
+// plistScope is the launchd domain a wrappable plist belongs to.
 //
-//	~/Library/LaunchAgents    yours          gui/<uid>    no root
-//	/Library/LaunchAgents     all users      gui/<uid>    root to write
-//	/Library/LaunchDaemons    the system     system       root to write and load
+// Only one of the three locations goguma scans qualifies:
 //
-// Getting the domain wrong is not a small mistake. Bootstrapping a daemon into
-// `gui/<uid>` fails, and doing it the other way round would load a user agent
-// as root. Both are decided here, from the path, rather than assumed.
+//	~/Library/LaunchAgents    yours          gui/<uid>    wrapped
+//	/Library/LaunchAgents     all users      gui/<uid>    never wrapped
+//	/Library/LaunchDaemons    the system     system       never wrapped
+//
+// The other two used to be wrapped through sudo. The edit itself was careful,
+// and it still produced a job running as root, or in other people's sessions,
+// whose first argument was ~/.local/bin/goguma-mark: a file any program
+// running as the user can replace. The care was in the wrong place. `import`
+// no longer offers it (see chooseSystemWideAction), and this refuses it again
+// in case anything else ever asks.
 type plistScope struct {
-	domain    string
-	needsRoot bool
+	domain string
 }
 
 func scopeOf(path string) (plistScope, error) {
+	if scan.SystemWidePlist(path) {
+		return plistScope{}, systemWideWrapRefusal(path)
+	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return plistScope{}, err
 	}
-	gui := "gui/" + strconv.Itoa(os.Getuid())
-	switch {
-	case strings.HasPrefix(path, filepath.Join(home, "Library", "LaunchAgents")+string(os.PathSeparator)):
-		return plistScope{domain: gui}, nil
-	case strings.HasPrefix(path, "/Library/LaunchAgents/"):
-		return plistScope{domain: gui, needsRoot: true}, nil
-	case strings.HasPrefix(path, "/Library/LaunchDaemons/"):
-		return plistScope{domain: "system", needsRoot: true}, nil
+	agents := filepath.Join(home, "Library", "LaunchAgents") + string(os.PathSeparator)
+	if strings.HasPrefix(filepath.Clean(path), agents) {
+		return plistScope{domain: guiDomain()}, nil
 	}
 	return plistScope{}, fmt.Errorf("%s isn't in a launchd directory goguma edits", path)
 }
 
-// edit applies the wrapper, through sudo when the file is root-owned.
-//
-// The root case is not a second implementation. The plist is copied to a
-// temporary file, wrapped there with exactly the code the unprivileged path
-// uses, validated, and only then installed back over the original. So the
-// edit itself is never performed as root, and a failure halfway leaves the
-// real file untouched rather than half-written.
-func (s plistScope) edit(path, markPath, slug string) error {
-	if !s.needsRoot {
-		return insertWrapper(path, markPath, slug)
-	}
-
-	tmp, err := os.CreateTemp("", "goguma-plist-*.plist")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	tmp.Close()
-	defer os.Remove(tmpName)
-
-	original, err := os.ReadFile(path)
-	if err != nil {
-		return err
-	}
-	if err := os.WriteFile(tmpName, original, 0o644); err != nil {
-		return err
-	}
-	if err := insertWrapper(tmpName, markPath, slug); err != nil {
-		return err
-	}
-	if out, lerr := exec.Command("plutil", "-lint", tmpName).CombinedOutput(); lerr != nil {
-		return fmt.Errorf("the edited copy didn't validate, so nothing was installed: %s", bytes.TrimSpace(out))
-	}
-	return sudoInstall(tmpName, path)
-}
+func guiDomain() string { return "gui/" + strconv.Itoa(os.Getuid()) }
 
 func (s plistScope) restore(backup, path string) {
-	if s.needsRoot {
-		_ = sudoInstall(backup, path)
-		return
-	}
 	if b, err := os.ReadFile(backup); err == nil {
 		_ = os.WriteFile(path, b, 0o644)
 	}
@@ -261,18 +227,11 @@ func (s plistScope) restore(backup, path string) {
 // bootout on a job that is not loaded is an error and an expected one, so it
 // is not checked; bootstrap is the step that has to succeed.
 func (s plistScope) reload(path, label string) error {
-	run := func(args ...string) *exec.Cmd { return exec.Command("launchctl", args...) }
-	if s.needsRoot {
-		run = func(args ...string) *exec.Cmd {
-			return exec.Command("sudo", append([]string{"launchctl"}, args...)...)
-		}
-	}
-
-	boot := run("bootout", s.domain+"/"+label)
+	boot := exec.Command("launchctl", "bootout", s.domain+"/"+label)
 	boot.Stdin, boot.Stdout, boot.Stderr = os.Stdin, os.Stdout, os.Stderr
 	_ = boot.Run()
 
-	cmd := run("bootstrap", s.domain, path)
+	cmd := exec.Command("launchctl", "bootstrap", s.domain, path)
 	cmd.Stdin, cmd.Stdout = os.Stdin, os.Stdout
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -291,24 +250,12 @@ func (s plistScope) reload(path, label string) error {
 	return nil
 }
 
-// sudoInstall puts src over dst as root, preserving dst's mode and owner the
-// way `install` does.
-func sudoInstall(src, dst string) error {
-	cmd := exec.Command("sudo", "install", "-m", "0644", "-o", "root", "-g", "wheel", src, dst)
-	cmd.Stdin, cmd.Stdout = os.Stdin, os.Stdout
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		if stderr.Len() > 0 {
-			return fmt.Errorf("%s", bytes.TrimSpace(stderr.Bytes()))
-		}
-		return err
-	}
-	return nil
+func launchdBackupDir(ctx *Context) string {
+	return filepath.Join(ctx.Layout.StateDir, "launchd-backup")
 }
 
 func backUpPlist(ctx *Context, path, label string) (string, error) {
-	dir := filepath.Join(ctx.Layout.StateDir, "launchd-backup")
+	dir := launchdBackupDir(ctx)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
@@ -321,11 +268,4 @@ func backUpPlist(ctx *Context, path, label string) (string, error) {
 		return "", fmt.Errorf("couldn't save a backup to %s, so nothing was changed: %w", dest, err)
 	}
 	return dest, nil
-}
-
-// needsRootToWrap reports whether wrapping this plist will ask for a password,
-// so the prompt can say so before the user chooses rather than after.
-func needsRootToWrap(path string) bool {
-	scope, err := scopeOf(path)
-	return err == nil && scope.needsRoot
 }
