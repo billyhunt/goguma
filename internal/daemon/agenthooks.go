@@ -57,13 +57,7 @@ func (d *Daemon) reconcileAgentHooks(cfg config.Config) {
 		if st.Installed && !st.Stale {
 			continue
 		}
-		doc, err := agenthooks.ReadConfig(h.Path())
-		if err != nil {
-			d.log.Debug("couldn't read an agent's config", "agent", h.ID, "err", err)
-			continue
-		}
-		if _, err := agenthooks.WriteConfig(h.Path(),
-			agenthooks.Apply(doc, h, binDir, false)); err != nil {
+		if _, err := agenthooks.Configure(h, binDir, false); err != nil {
 			d.log.Warn("couldn't update an agent's config", "agent", h.ID, "err", err)
 			continue
 		}

@@ -31,7 +31,7 @@ to do just those.
   goguma hooks install claude-code
   goguma hooks remove
 
-Known agents: claude-code, codex, cursor.
+Known agents: claude-code, codex, cursor, gemini-cli, omp.
 
 This is needed because an agent cannot be recognised from outside. Its process
 is there whether or not it is working, and processor use does not separate the
@@ -46,6 +46,9 @@ lapses by itself rather than being left on. The safety cutouts still apply.
 What it writes is one command per event in that agent's own configuration file,
 alongside whatever is already there. Your existing hooks are kept, a copy of the
 file is made first, and if the result does not parse the original goes back.
+Oh My Pi runs extensions rather than commands, so for it goguma writes a file of
+its own, ~/.omp/agent/extensions/goguma-agent-hook.ts, and never replaces a file
+of that name it did not write.
 'goguma hooks remove' takes out what it added and nothing else. Name agents to
 leave only those out; with no names it opts out every known agent, including
 ones not installed yet. The background service leaves them out until 'goguma
@@ -165,7 +168,7 @@ func hooksStatus(ctx *Context, binDir string) error {
 		case st.Stale:
 			anyPresent, anyMissing = true, true
 			r.Printf("  %s %-14s %s\n", r.Warn(sym.Warn), h.ID,
-				r.Warn("configured, but for a goguma somewhere else; re-run install"))
+				r.Warn("configured for an older or moved goguma; re-run install"))
 		case st.Installed:
 			anyPresent = true
 			r.Printf("  %s %-14s %s\n", r.Good(sym.OK), h.ID, r.Muted(installedNote))
@@ -219,15 +222,9 @@ func hooksApply(ctx *Context, chosen []agenthooks.Harness, binDir string, remove
 			continue
 		}
 		path := h.Path()
-		doc, err := agenthooks.ReadConfig(path)
+		backup, err := agenthooks.Configure(h, binDir, remove)
 		if err != nil {
 			r.Printf("  %s %-14s %s\n", r.Warn(sym.Warn), h.ID, r.Warn(err.Error()))
-			continue
-		}
-		doc = agenthooks.Apply(doc, h, binDir, remove)
-		backup, err := agenthooks.WriteConfig(path, doc)
-		if err != nil {
-			r.Printf("  %s %-14s %s\n", r.Danger(sym.Warn), h.ID, r.Danger(err.Error()))
 			continue
 		}
 		touched++

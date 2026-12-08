@@ -26,6 +26,10 @@ type Harness struct {
 	dir string
 	// file is the config to edit, inside dir.
 	file string
+	// ownFile marks a Harness that runs extensions rather than shell hooks.
+	// goguma does not edit a document there; it owns the whole file, writes
+	// it from extensionSource, and deletes it on removal.
+	ownFile bool
 	// nested is the shape of the events map.
 	//
 	// Claude Code and Codex both take hooks.<Event> = [ {hooks: [{type, command}]} ].
@@ -87,9 +91,21 @@ var Harnesses = []Harness{
 		renewOn: []string{"BeforeAgent", "AfterTool"},
 		stopOn:  []string{"AfterAgent", "SessionEnd"},
 	},
+	{
+		// Oh My Pi has no shell hook config. It loads every TypeScript file in
+		// ~/.omp/agent/extensions, so goguma puts its own file there; that
+		// file spawns `goguma agent-hook` on the agent's own turn and tool
+		// events. See extensionSource.
+		ID: "omp", Name: "Oh My Pi",
+		dir: "~/.omp/agent", file: "extensions/goguma-agent-hook.ts", ownFile: true,
+	},
 }
 
 func (h Harness) Path() string { return filepath.Join(ExpandHome(h.dir), h.file) }
+
+// OwnsFile reports whether goguma owns the whole file at Path, rather than a
+// line inside somebody else's config.
+func (h Harness) OwnsFile() bool { return h.ownFile }
 
 // present reports whether this Harness is installed, judged by its own config
 // directory rather than by a running process: an agent that is not running at
@@ -135,20 +151,35 @@ type State struct {
 	// shadowing it reads as a bug at every call site.
 	Found     bool
 	Installed bool
-	// stale is an installed entry whose command no longer matches, which
-	// happens when goguma moves. Reported separately because the fix is the
-	// same command but the message is not "already done".
+	// stale is an installed entry that no longer matches what goguma would
+	// write now: goguma moved, or (for an owned file) its template changed.
+	// Reported separately because the fix is the same command but the
+	// message is not "already done".
 	Stale bool
 	Err   error
 }
 
-// inspect reads one Harness's config without changing it.
+// Inspect reads one Harness's config without changing it.
 func Inspect(h Harness, binDir string) State {
 	st := State{H: h, Found: h.Present()}
 	if !st.Found {
 		return st
 	}
-	doc, err := ReadConfig(h.Path())
+	if h.ownFile {
+		b, err := os.ReadFile(h.Path())
+		switch {
+		case os.IsNotExist(err):
+		case err != nil:
+			st.Err = err
+		case !strings.Contains(string(b), Marker):
+			st.Err = foreignFile(h.Path())
+		default:
+			st.Installed = true
+			st.Stale = string(b) != extensionSource(binDir)
+		}
+		return st
+	}
+	doc, err := readConfig(h.Path())
 	if err != nil {
 		st.Err = err
 		return st
@@ -171,9 +202,25 @@ func Inspect(h Harness, binDir string) State {
 	return st
 }
 
-// readJSONFile reads a config, treating "not there" as an empty document so a
+// Configure installs goguma's hooks into one Harness, or removes them.
+//
+// The single way in for both kinds: a line in somebody else's JSON config,
+// backed up first (backup names the copy), or a whole file goguma owns, which
+// needs no backup because nobody else writes it.
+func Configure(h Harness, binDir string, remove bool) (backup string, err error) {
+	if h.ownFile {
+		return "", configureExtension(h.Path(), binDir, remove)
+	}
+	doc, err := readConfig(h.Path())
+	if err != nil {
+		return "", err
+	}
+	return writeConfig(h.Path(), apply(doc, h, binDir, remove))
+}
+
+// readConfig reads a config, treating "not there" as an empty document so a
 // Harness with no config yet is configured rather than skipped.
-func ReadConfig(path string) (map[string]any, error) {
+func readConfig(path string) (map[string]any, error) {
 	b, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
 		return map[string]any{}, nil
@@ -220,14 +267,14 @@ func CommandsIn(doc map[string]any, h Harness) []string {
 	return out
 }
 
-// applyHooks returns the document with goguma's entries set, leaving everything
+// apply returns the document with goguma's entries set, leaving everything
 // else exactly as it was.
 //
 // The rule throughout: read what is there, drop only entries carrying goguma's
 // marker, append fresh ones. A user's own hooks on the same event survive
 // untouched and keep their order, which matters because hooks on one event run
 // in the order they appear.
-func Apply(doc map[string]any, h Harness, binDir string, remove bool) map[string]any {
+func apply(doc map[string]any, h Harness, binDir string, remove bool) map[string]any {
 	renew, stop := Commands(binDir)
 
 	if h.version != 0 {
@@ -302,14 +349,14 @@ func newHookBlock(h Harness, cmd string) map[string]any {
 	return map[string]any{"command": cmd}
 }
 
-// writeJSONFile writes a config back, keeping a copy of the old one first and
+// writeConfig writes a config back, keeping a copy of the old one first and
 // putting it back if the result does not parse.
 //
 // The same shape as `goguma import --register`, and for the same reason: this
 // is goguma editing a file that belongs to another program, and the only
 // acceptable version of that is one that cannot leave the file worse than it
 // found it.
-func WriteConfig(path string, doc map[string]any) (backup string, err error) {
+func writeConfig(path string, doc map[string]any) (backup string, err error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return "", err
 	}
@@ -338,7 +385,7 @@ func WriteConfig(path string, doc map[string]any) (backup string, err error) {
 	// Verify by reading it back. A config that does not parse is a broken
 	// agent, so the old one goes back rather than being left for the user to
 	// discover the next time they open the tool.
-	if _, err := ReadConfig(path); err != nil {
+	if _, err := readConfig(path); err != nil {
 		if backup != "" {
 			if b, rerr := os.ReadFile(backup); rerr == nil {
 				_ = os.WriteFile(path, b, 0o600)

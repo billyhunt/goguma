@@ -15,7 +15,7 @@ import (
 func hooksTestContext(t *testing.T) *Context {
 	t.Helper()
 	t.Setenv("HOME", t.TempDir())
-	for _, dir := range []string{".claude", ".cursor"} {
+	for _, dir := range []string{".claude", ".cursor", ".omp/agent"} {
 		if err := os.MkdirAll(filepath.Join(os.Getenv("HOME"), dir), 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -54,9 +54,9 @@ func TestHookRemoveAndInstallAffectOnlyNamedHarnesses(t *testing.T) {
 	}
 	assertHookOptOuts(t, ctx, map[string]bool{"claude-code": true})
 	for _, h := range agenthooks.Harnesses {
-		if h.ID == "claude-code" || h.ID == "cursor" {
+		if h.ID == "claude-code" || h.ID == "cursor" || h.ID == "omp" {
 			st := agenthooks.Inspect(h, gogumaBinDir())
-			if st.Err != nil || st.Installed != (h.ID == "cursor") {
+			if st.Err != nil || st.Installed != (h.ID != "claude-code") {
 				t.Errorf("unexpected %s hooks after targeted commands: %+v", h.ID, st)
 			}
 		}
