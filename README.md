@@ -231,6 +231,11 @@ A hold is released early if the CPU goes above 80°C or the battery drops
 below 10%, both configurable. So a laptop that is awake in a closed bag stops
 heating up, and one on battery doesn't run out of charge.
 
+To keep the Mac running with the lid closed until the battery runs low, use
+`goguma awake until-cutout`, or **Until 10% Battery** in the Keep Awake menu.
+It has no time limit. On battery it ends at the low-battery cutout, lid open or
+closed, and the Mac then sleeps normally. On power it holds until you stop it.
+
 <div align="center">
 
 <img src="Docs/media/safety.png" width="850" alt="The Safety section of goguma's settings, with sliders for the temperature and battery cutouts">

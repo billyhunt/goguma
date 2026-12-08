@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/junnam586/goguma/internal/config"
 	"github.com/junnam586/goguma/internal/ipc"
 	"github.com/junnam586/goguma/internal/model"
 	"github.com/junnam586/goguma/internal/power"
@@ -17,12 +18,16 @@ import (
 // mistyped unit, and a window shorter than a tick would be released before the
 // user saw it take effect.
 //
-// The ceiling is the real safeguard. There is deliberately no "stay awake
-// until I say otherwise": a hold nobody remembers is exactly the failure the
-// safety chapter exists to prevent (a laptop held awake in a bag overnight)
-// and the difference between that and a bounded window is that the bounded one
-// ends by itself. Twelve hours is longer than any deliberate use of this and
-// still cannot run past a working day.
+// The ceiling is the safeguard for a timed window: a hold nobody remembers is
+// exactly the failure the safety chapter exists to prevent (a laptop held
+// awake in a bag overnight), and a bounded window ends by itself. Twelve hours
+// is longer than any deliberate timed use and still cannot run past a working
+// day.
+//
+// The one unbounded form is KeepAwakeUntilCutout, and it is bounded by the
+// battery instead: on battery power it ends at low_battery_cutout_pct whether
+// the lid is open or closed. On AC power it holds until it is released, which
+// is what it was asked for; the thermal cutout still applies to it.
 const (
 	MinKeepAwake = time.Minute
 	MaxKeepAwake = 12 * time.Hour
@@ -57,7 +62,15 @@ func keepAwakeJob() *model.Job {
 // and a client cannot get into the state of having asked for a window it has
 // no matching call to close.
 func (d *Daemon) KeepAwake(want time.Duration, now time.Time) (ipc.KeepAwakeResp, error) {
-	return d.keepAwake(want, false, now)
+	return d.keepAwake(want, false, false, now)
+}
+
+// KeepAwakeUntilCutout opens a manual keep-awake with no time limit, replacing
+// any window that is open. It ends when the battery falls to
+// low_battery_cutout_pct on battery power, when a safety cutout fires, or when
+// it is released.
+func (d *Daemon) KeepAwakeUntilCutout(now time.Time) (ipc.KeepAwakeResp, error) {
+	return d.keepAwake(0, false, true, now)
 }
 
 // ExtendKeepAwake adds to the current window's deadline, or opens a window of
@@ -68,11 +81,11 @@ func (d *Daemon) ExtendKeepAwake(add time.Duration, now time.Time) (ipc.KeepAwak
 	}
 	// Capped so adding the time left cannot overflow into a negative, which
 	// would read as a cancel. Above the ceiling, so it still reports Clamped.
-	return d.keepAwake(min(add, 2*MaxKeepAwake), true, now)
+	return d.keepAwake(min(add, 2*MaxKeepAwake), true, false, now)
 }
 
-func (d *Daemon) keepAwake(want time.Duration, extend bool, now time.Time) (ipc.KeepAwakeResp, error) {
-	if want <= 0 {
+func (d *Daemon) keepAwake(want time.Duration, extend, untilCutout bool, now time.Time) (ipc.KeepAwakeResp, error) {
+	if want <= 0 && !untilCutout {
 		d.releaseKeepAwake(now)
 		return ipc.KeepAwakeResp{}, nil
 	}
@@ -86,10 +99,18 @@ func (d *Daemon) keepAwake(want time.Duration, extend bool, now time.Time) (ipc.
 	// that can be caught.
 	d.mu.RLock()
 	cut := d.latch.Active()
+	st, cutoutPct := d.lastState, d.cfg.LowBatteryCutoutPct
 	d.mu.RUnlock()
 	if cut != nil {
 		return ipc.KeepAwakeResp{}, fmt.Errorf(
 			"a safety cutout is active (%s); holds stay suspended until conditions recover", cut.Detail)
+	}
+	// An until-cutout hold opened at or below its own end point would be
+	// released on the next tick, which reads as the request being ignored.
+	if untilCutout && atLowBattery(st, cutoutPct) {
+		return ipc.KeepAwakeResp{}, fmt.Errorf(
+			"the battery is at %d%%, at or below the %d%% low-battery cutout; plug in first",
+			st.BatteryPct, cutoutPct)
 	}
 
 	job := keepAwakeJob()
@@ -98,7 +119,7 @@ func (d *Daemon) keepAwake(want time.Duration, extend bool, now time.Time) (ipc.
 	// part (on Linux it deliberately waits 300ms) and holding d.mu across it
 	// would stall every tick and every status call for its duration.
 	h := &hold{job: job, fireAt: now, openedAt: now,
-		batteryStart: batteryLevel(d.lastState)}
+		batteryStart: batteryLevel(d.lastState), untilCutout: untilCutout}
 	if a, err := d.plat.HoldIdleSleep("goguma: " + job.Name); err != nil {
 		d.log.Error("couldn't hold idle sleep for a manual keep-awake", "err", err)
 	} else {
@@ -106,20 +127,35 @@ func (d *Daemon) keepAwake(want time.Duration, extend bool, now time.Time) (ipc.
 	}
 
 	d.mu.Lock()
+	prev, open := d.holds[model.KeepAwakeJobID]
+	// Adding time to a hold with no deadline has nothing to add to, and
+	// opening a timed window in its place would quietly shorten it.
+	if extend && open && prev.untilCutout {
+		d.mu.Unlock()
+		if h.assertion != nil {
+			if err := h.assertion.Release(); err != nil {
+				d.log.Warn("releasing an unused idle assertion failed", "err", err)
+			}
+		}
+		return ipc.KeepAwakeResp{}, fmt.Errorf(
+			"keep-awake already runs until the battery cutout; end it with 'goguma awake off' or ask for a fixed time instead")
+	}
 	// The time left is read under the same lock as the replace, so a cancel
 	// or a second extend cannot land in between and be undone or lost.
 	if until := d.keepAwakeUntilLocked(); extend && until != nil {
 		want += max(until.Sub(now), 0)
 	}
-	ceiling, clamped := clampKeepAwake(want)
-	h.ceiling = ceiling
+	var clamped bool
+	if !untilCutout {
+		h.ceiling, clamped = clampKeepAwake(want)
+	}
 	// Replace rather than stack, unless extending. A plain request is a new
 	// period starting now, not the sum of it and the last one. The old
 	// hold is finished properly instead of being overwritten, because dropping
 	// the map entry would strand its idle assertion with nothing left able to
 	// release it; the machine would then refuse to idle-sleep until the daemon
 	// restarted.
-	if prev, ok := d.holds[model.KeepAwakeJobID]; ok {
+	if open {
 		d.finishHoldLocked(prev, now, model.OutcomeOK)
 	}
 	d.holds[job.ID] = h
@@ -128,13 +164,53 @@ func (d *Daemon) keepAwake(want time.Duration, extend bool, now time.Time) (ipc.
 	d.mu.Unlock()
 
 	d.syncSleepBlock()
+	if untilCutout {
+		d.log.Info("keep-awake opened until the battery cutout", "cutout_pct", cutoutPct)
+		d.event(store.Event{
+			Kind: store.EventWindowOpened, JobID: job.ID, JobName: job.Name,
+			Message: fmt.Sprintf("manual keep-awake until the battery reaches %d%%", cutoutPct),
+		})
+		return ipc.KeepAwakeResp{Active: true, UntilBatteryPct: cutoutPct}, nil
+	}
 	d.log.Info("keep-awake window opened",
-		"for", ceiling, "until", until.Format(time.RFC3339), "clamped", clamped)
+		"for", h.ceiling, "until", until.Format(time.RFC3339), "clamped", clamped)
 	d.event(store.Event{
 		Kind: store.EventWindowOpened, JobID: job.ID, JobName: job.Name,
-		Message: fmt.Sprintf("manual keep-awake for %s", model.HumanDuration(ceiling)),
+		Message: fmt.Sprintf("manual keep-awake for %s", model.HumanDuration(h.ceiling)),
 	})
 	return ipc.KeepAwakeResp{Active: true, Until: &until, Clamped: clamped}, nil
+}
+
+// atLowBattery reports whether the machine is on battery at or below pct.
+// An unread battery (-1) is never low, matching EvaluateCutout.
+func atLowBattery(st power.State, pct int) bool {
+	return !st.OnAC && st.BatteryPct >= 0 && st.BatteryPct <= pct
+}
+
+// endKeepAwakeAtLowBattery releases an until-cutout keep-awake once the
+// battery reaches the cutout on battery power.
+//
+// The safety cutout only fires with the lid closed, and it releases every
+// hold and latches. This is the hold's own end point instead: it applies with
+// the lid open too, because "until the battery is low" means the same thing
+// either way, and it leaves job holds alone.
+func (d *Daemon) endKeepAwakeAtLowBattery(st power.State, cfg config.Config, now time.Time) {
+	if !atLowBattery(st, cfg.LowBatteryCutoutPct) {
+		return
+	}
+	d.mu.Lock()
+	h, ok := d.holds[model.KeepAwakeJobID]
+	ended := ok && h.untilCutout
+	if ended {
+		d.finishHoldLocked(h, now, model.OutcomeOK)
+	}
+	d.mu.Unlock()
+	if !ended {
+		return
+	}
+	d.log.Info("keep-awake ended at the battery cutout",
+		"battery_pct", st.BatteryPct, "cutout_pct", cfg.LowBatteryCutoutPct)
+	d.syncSleepBlock()
 }
 
 // releaseKeepAwake closes the manual window if one is open, reporting whether
@@ -205,14 +281,24 @@ func (d *Daemon) releaseDisplayLocked(h *hold) {
 	h.displayAssertion = nil
 }
 
-// keepAwakeUntilLocked reports the end of the manual window. Caller holds d.mu.
+// keepAwakeUntilLocked reports the end of the manual window, nil when none is
+// open or the open one has no time limit. Caller holds d.mu.
 func (d *Daemon) keepAwakeUntilLocked() *time.Time {
 	h, ok := d.holds[model.KeepAwakeJobID]
-	if !ok {
+	if !ok || h.untilCutout {
 		return nil
 	}
 	until := h.deadline()
 	return &until
+}
+
+// keepAwakeUntilBatteryPctLocked reports the charge an until-cutout
+// keep-awake ends at, 0 when none is open. Caller holds d.mu.
+func (d *Daemon) keepAwakeUntilBatteryPctLocked() int {
+	if h, ok := d.holds[model.KeepAwakeJobID]; ok && h.untilCutout {
+		return d.cfg.LowBatteryCutoutPct
+	}
+	return 0
 }
 
 // clampKeepAwake bounds a requested window, reporting whether it had to move.

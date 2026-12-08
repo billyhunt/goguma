@@ -226,7 +226,8 @@ struct PopoverView: View {
     private static let stateMarkSize: CGFloat = 16
 
     /// A job hold counts up; you want to know how long it has been running.
-    /// A manual hold counts down, because the user chose the end.
+    /// A timed manual hold counts down, because the user chose the end. One
+    /// with no time limit counts up like a job: its end is a battery level.
     private func holdCounter(_ hold: Hold) -> String {
         if hold.isManual, let until = store.status?.keepAwakeUntil.meaningful {
             return WGDuration(seconds: max(0, until.timeIntervalSince(store.now))).clockString
@@ -239,7 +240,17 @@ struct PopoverView: View {
             let left = WGDuration(seconds: max(0, until.timeIntervalSince(store.now)))
             return "Staying awake for another \(left.displayString)"
         }
+        if hold.isManual, let pct = keepAwakeUntilBatteryPct {
+            return "Staying awake until the battery reaches \(pct)%, "
+                + "held for \(hold.elapsed(at: store.now).displayString)"
+        }
         return "Held for \(hold.elapsed(at: store.now).displayString)"
+    }
+
+    /// The charge an open keep-awake with no time limit ends at, if one is open.
+    private var keepAwakeUntilBatteryPct: Int? {
+        guard let pct = store.status?.keepAwakeUntilBatteryPct, pct > 0 else { return nil }
+        return pct
     }
 
     /// Lowercase on purpose. The voice is plain and calm, and a 20pt sentence
@@ -374,10 +385,15 @@ struct PopoverView: View {
             // false for it: "waiting for the job to appear" describes a job
             // that does not exist and will never arrive.
             if hold.isManual {
-                guard let until = store.status?.keepAwakeUntil.meaningful else {
-                    return "You asked for this."
+                if let until = store.status?.keepAwakeUntil.meaningful {
+                    return "Until \(Format.clock(until))."
                 }
-                return "Until \(Format.clock(until))."
+                if let pct = keepAwakeUntilBatteryPct {
+                    return store.status?.power.onAC == true
+                        ? "Until you stop it, or \(pct)% battery once unplugged."
+                        : "Until the battery reaches \(pct)%."
+                }
+                return "You asked for this."
             }
             // A wrapped command is running by definition: goguma started it.
             // It is not waiting to appear, it was never going to be found in
@@ -956,6 +972,23 @@ struct PopoverView: View {
                 }
             }
             .disabled(store.isPerformingAction)
+        } else if let pct = keepAwakeUntilBatteryPct {
+            Button {
+                store.perform("Released the manual hold.") { client in
+                    _ = try await client.keepAwake(for: .zero)
+                }
+            } label: {
+                HStack(spacing: Theme.Space.xs) {
+                    Text("Stop")
+                    Text("at \(pct)%")
+                        .foregroundStyle(Theme.Colors.awakeCountdown)
+                        .opacity(store.isPerformingAction ? 0.5 : 1)
+                }
+                .frame(maxWidth: .infinity)
+            }
+            .accessibilityLabel("Stop, otherwise staying awake until the battery reaches \(pct) percent")
+            .help("End the manual hold and let the Mac sleep normally.")
+            .disabled(store.isPerformingAction)
         } else {
             // A plain Button with a real AppKit menu, not SwiftUI's `Menu`.
             //
@@ -1018,9 +1051,24 @@ struct PopoverView: View {
             item.representedObject = choice.seconds
             menu.addItem(item)
         }
+        // Offered only to start a hold, and only to a daemon that knows the
+        // request: an older one would read its zero duration as a cancel.
+        if !extend, store.status?.capabilities.contains("keep_awake_until_cutout") == true {
+            menu.addItem(.separator())
+            let pct = store.config?.lowBatteryCutoutPct ?? 0
+            let item = NSMenuItem(
+                title: pct > 0 ? "Until \(pct)% Battery" : "Until Low Battery",
+                action: #selector(KeepAwakeMenuTarget.pickUntilCutout(_:)), keyEquivalent: ""
+            )
+            item.target = KeepAwakeMenuTarget.shared
+            item.toolTip = "No time limit. On battery it ends at the low-battery cutout, "
+                + "lid open or closed; on power it holds until you stop it."
+            menu.addItem(item)
+        }
         KeepAwakeMenuTarget.shared.onPick = { seconds in
             keepAwake(WGDuration(seconds: seconds), extend: extend)
         }
+        KeepAwakeMenuTarget.shared.onUntilCutout = { keepAwakeUntilCutout() }
         menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
     }
 
@@ -1036,6 +1084,13 @@ struct PopoverView: View {
             let suffix = !response.clamped ? ""
                 : extend ? " (capped at 12 hours from now)" : " (adjusted to the allowed range)"
             return "Awake until \(Format.clock(until))" + suffix
+        }
+    }
+
+    private func keepAwakeUntilCutout() {
+        store.performReporting { client in
+            let response = try await client.keepAwakeUntilCutout()
+            return "Awake until the battery reaches \(response.untilBatteryPct)%."
         }
     }
 
@@ -1269,9 +1324,14 @@ private struct FooterButtonStyle: ButtonStyle {
 final class KeepAwakeMenuTarget: NSObject {
     static let shared = KeepAwakeMenuTarget()
     var onPick: ((Double) -> Void)?
+    var onUntilCutout: (() -> Void)?
 
     @objc func pick(_ sender: NSMenuItem) {
         guard let seconds = sender.representedObject as? Double else { return }
         onPick?(seconds)
+    }
+
+    @objc func pickUntilCutout(_ sender: NSMenuItem) {
+        onUntilCutout?()
     }
 }

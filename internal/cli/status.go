@@ -91,12 +91,21 @@ func printStatus(r *render.Renderer, st model.Status) {
 		// other to the daemon, but it has no job behind it, so the job shape
 		// below would describe it as something that is "waiting for the job to
 		// start" and never will.
-		if st.KeepAwakeUntil != nil {
+		switch {
+		case st.KeepAwakeUntil != nil:
 			r.Printf("  %s %s · %s\n", r.Good(sym.Bullet),
 				r.Accent("keep awake"), r.Muted("held manually"))
 			r.Printf("      %s\n", r.Muted(fmt.Sprintf("%s left, until %s",
 				model.HumanDuration(st.KeepAwakeUntil.Sub(now)),
 				st.KeepAwakeUntil.Local().Format("15:04"))))
+		case st.KeepAwakeUntilBatteryPct > 0:
+			r.Printf("  %s %s · %s\n", r.Good(sym.Bullet),
+				r.Accent("keep awake"), r.Muted("held manually"))
+			until := fmt.Sprintf("until the battery reaches %d%%", st.KeepAwakeUntilBatteryPct)
+			if st.Power.OnAC {
+				until = "on AC power, until you release it; " + until + " once unplugged"
+			}
+			r.Printf("      %s\n", r.Muted(until))
 		}
 
 		for _, h := range st.Holds {

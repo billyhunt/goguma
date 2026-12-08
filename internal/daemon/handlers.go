@@ -163,7 +163,12 @@ func (d *Daemon) handle(ctx context.Context, op ipc.Op, payload json.RawMessage)
 		if err := json.Unmarshal(payload, &req); err != nil {
 			return nil, err
 		}
-		if req.Extend {
+		switch {
+		case req.UntilCutout && req.Extend:
+			return nil, fmt.Errorf("a keep-awake until the battery cutout has no time to add to")
+		case req.UntilCutout:
+			return d.KeepAwakeUntilCutout(time.Now())
+		case req.Extend:
 			return d.ExtendKeepAwake(req.For.D(), time.Now())
 		}
 		return d.KeepAwake(req.For.D(), time.Now())
@@ -243,8 +248,9 @@ func (d *Daemon) Status() model.Status {
 	defer d.mu.Unlock()
 
 	st := model.Status{
-		AgentSessions:   d.agentSessionsLocked(time.Now()),
-		Capabilities:    []string{model.CapabilityKeepAwakeExtend, model.CapabilityKeepDisplayAwake},
+		AgentSessions: d.agentSessionsLocked(time.Now()),
+		Capabilities: []string{model.CapabilityKeepAwakeExtend, model.CapabilityKeepDisplayAwake,
+			model.CapabilityKeepAwakeUntilCutout},
 		SchemaVersion:   1,
 		DaemonRunning:   true,
 		DaemonVersion:   d.version,
@@ -273,6 +279,7 @@ func (d *Daemon) Status() model.Status {
 	}
 	st.SleepBlocked = st.Holding && st.HelperConnected
 	st.KeepAwakeUntil = d.keepAwakeUntilLocked()
+	st.KeepAwakeUntilBatteryPct = d.keepAwakeUntilBatteryPctLocked()
 	for _, h := range d.holds {
 		st.Holds = append(st.Holds, h.view())
 	}

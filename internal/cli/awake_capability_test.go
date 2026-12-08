@@ -16,18 +16,21 @@ import (
 	"github.com/junnam586/goguma/internal/render"
 )
 
-func TestAwakeChecksExtendCapabilityBeforeSending(t *testing.T) {
+func TestAwakeChecksCapabilitiesBeforeSending(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
 		capabilities []string
 		arg          string
-		refuse       bool
+		refusal      string // substring of the expected error; empty means the request is sent
 	}{
-		{"old daemon", nil, "+30m", true},
-		{"unrelated capability", []string{model.CapabilityKeepDisplayAwake}, "+30m", true},
-		{"supported", []string{model.CapabilityKeepAwakeExtend}, "+30m", false},
-		{"plain start stays compatible", nil, "30m", false},
-		{"stop stays compatible", nil, "off", false},
+		{"old daemon", nil, "+30m", "does not support adding time"},
+		{"unrelated capability", []string{model.CapabilityKeepDisplayAwake}, "+30m", "does not support adding time"},
+		{"supported", []string{model.CapabilityKeepAwakeExtend}, "+30m", ""},
+		{"plain start stays compatible", nil, "30m", ""},
+		{"stop stays compatible", nil, "off", ""},
+		// An old daemon reads until-cutout's zero duration as a cancel.
+		{"until-cutout on old daemon", []string{model.CapabilityKeepAwakeExtend}, "until-cutout", "does not support 'until-cutout'"},
+		{"until-cutout supported", []string{model.CapabilityKeepAwakeUntilCutout}, "until-cutout", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// Unix socket paths on macOS must be short, unlike the default
@@ -70,9 +73,9 @@ func TestAwakeChecksExtendCapabilityBeforeSending(t *testing.T) {
 			})
 			ctx := &Context{Socket: filepath.Join(dir, "d.sock"), Out: render.NewPlain(io.Discard)}
 			err = cmdAwake.Run(ctx, []string{tc.arg})
-			if tc.refuse {
-				if err == nil || !strings.Contains(err.Error(), "does not support adding time") || !strings.Contains(err.Error(), "restart") {
-					t.Fatalf("old daemon refusal = %v, want clear support and restart guidance", err)
+			if tc.refusal != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.refusal) || !strings.Contains(err.Error(), "restart") {
+					t.Fatalf("old daemon refusal = %v, want %q and restart guidance", err, tc.refusal)
 				}
 				select {
 				case req := <-requests:
@@ -86,8 +89,14 @@ func TestAwakeChecksExtendCapabilityBeforeSending(t *testing.T) {
 			}
 			select {
 			case req := <-requests:
+				if tc.arg == "until-cutout" {
+					if !req.UntilCutout || req.Extend {
+						t.Fatalf("request = %+v, want until_cutout without extend", req)
+					}
+					return
+				}
 				want, extend, err := parseAwakeArg(tc.arg)
-				if err != nil || req.For.D() != want || req.Extend != extend {
+				if err != nil || req.For.D() != want || req.Extend != extend || req.UntilCutout {
 					t.Fatalf("request = %+v, want duration %s, extend %v", req, want, extend)
 				}
 			default:
