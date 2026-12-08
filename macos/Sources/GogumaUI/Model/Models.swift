@@ -722,6 +722,9 @@ struct DaemonStatus: Codable, Sendable, Hashable {
 
     /// When a manual keep-awake window ends, if one is open.
     var keepAwakeUntil: WGDate?
+    /// The charge a manual keep-awake with no time limit ends at, 0 when the
+    /// open one is timed or none is open. `keepAwakeUntil` is nil while set.
+    var keepAwakeUntilBatteryPct = 0
 
     var helperConnected: Bool
     var helperVersion: String
@@ -755,6 +758,7 @@ struct DaemonStatus: Codable, Sendable, Hashable {
         case nextJob = "next_job"
         case nextFire = "next_fire"
         case keepAwakeUntil = "keep_awake_until"
+        case keepAwakeUntilBatteryPct = "keep_awake_until_battery_pct"
         case wakeScheduled = "wake_scheduled"
         case wakeError = "wake_error"
         case wakeSuppressed = "wake_suppressed"
@@ -784,6 +788,7 @@ struct DaemonStatus: Codable, Sendable, Hashable {
         wakeSuppressed = c.value(.wakeSuppressed, "")
         noWakeReason = c.value(.noWakeReason, "")
         keepAwakeUntil = c.optional(.keepAwakeUntil)
+        keepAwakeUntilBatteryPct = c.value(.keepAwakeUntilBatteryPct, 0)
         helperConnected = c.value(.helperConnected, false)
         helperVersion = c.value(.helperVersion, "")
         sleepBlocked = c.value(.sleepBlocked, false)
@@ -1384,11 +1389,21 @@ struct KeepAwakeRequest: Encodable, Sendable {
     var duration: WGDuration
     /// Add to the current window instead of replacing it.
     var extend: Bool
+    /// No time limit: end at the low-battery cutout instead. Send only when
+    /// the daemon advertises `keep_awake_until_cutout`; an older one reads the
+    /// zero duration as a cancel.
+    var untilCutout: Bool
     init(for duration: WGDuration, extend: Bool = false) {
         self.duration = duration
         self.extend = extend
+        self.untilCutout = false
     }
-    enum CodingKeys: String, CodingKey { case duration = "for", extend }
+    static var untilCutout: KeepAwakeRequest {
+        var request = KeepAwakeRequest(for: .zero)
+        request.untilCutout = true
+        return request
+    }
+    enum CodingKeys: String, CodingKey { case duration = "for", extend, untilCutout = "until_cutout" }
 }
 
 struct KeepAwakeResponse: Decodable, Sendable {
@@ -1397,14 +1412,20 @@ struct KeepAwakeResponse: Decodable, Sendable {
     /// UI can say so rather than silently showing a different number.
     var clamped: Bool
     var until: WGDate?
+    /// The charge a window with no time limit ends at; 0 for a timed one.
+    var untilBatteryPct: Int
 
-    enum CodingKeys: String, CodingKey { case active, clamped, until }
+    enum CodingKeys: String, CodingKey {
+        case active, clamped, until
+        case untilBatteryPct = "until_battery_pct"
+    }
 
     init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         active = c.value(.active, false)
         clamped = c.value(.clamped, false)
         until = c.optional(.until)
+        untilBatteryPct = c.value(.untilBatteryPct, 0)
     }
 }
 

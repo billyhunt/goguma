@@ -227,3 +227,43 @@ func TestPerHarnessOptOutLeavesOtherAgentsRepairable(t *testing.T) {
 		}
 	}
 }
+
+// TestReconcileInstallsTheOmpExtensionAndLeavesAForeignOneAlone. Oh My Pi is
+// configured by a file goguma owns rather than a line in a shared config, so
+// the daemon writes it once, does not rewrite it on every start, and never
+// replaces a file of that name that somebody else wrote.
+func TestReconcileInstallsTheOmpExtensionAndLeavesAForeignOneAlone(t *testing.T) {
+	withFakeHome(t, `{}`)
+	if err := os.MkdirAll(filepath.Join(os.Getenv("HOME"), ".omp", "agent"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var omp agenthooks.Harness
+	for _, h := range agenthooks.Harnesses {
+		if h.ID == "omp" {
+			omp = h
+		}
+	}
+	d := testDaemon(t)
+
+	d.reconcileAgentHooks(config.Default())
+	if st := agenthooks.Inspect(omp, gogumaBinDir()); !st.Installed || st.Stale || st.Err != nil {
+		t.Fatalf("the omp extension was not installed: %+v", st)
+	}
+	before, err := os.Stat(omp.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.reconcileAgentHooks(config.Default())
+	if after, err := os.Stat(omp.Path()); err != nil || !after.ModTime().Equal(before.ModTime()) {
+		t.Error("an extension that was already right was rewritten")
+	}
+
+	foreign := []byte("export default function () {}\n")
+	if err := os.WriteFile(omp.Path(), foreign, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d.reconcileAgentHooks(config.Default())
+	if got, _ := os.ReadFile(omp.Path()); string(got) != string(foreign) {
+		t.Errorf("the daemon replaced somebody else's extension:\n%s", got)
+	}
+}

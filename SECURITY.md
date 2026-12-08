@@ -186,12 +186,17 @@ puts them back. `goguma hooks` shows what is in place at any point.
 
 What goes in is a line calling `goguma agent-hook` on that agent's own
 prompt, tool-use and stop events, in `~/.claude/settings.json`,
-`~/.codex/hooks.json` or `~/.cursor/hooks.json`. It runs nothing that would not
+`~/.codex/hooks.json`, `~/.cursor/hooks.json` or `~/.gemini/settings.json`. It runs nothing that would not
 have run anyway and sends nothing anywhere: it opens and closes a sleep hold on
 the local socket. Hooks you already have are kept, in their existing order,
 alongside it. A copy of the file is written first, and if the rewritten file
 does not parse, the original is put back. A configuration goguma cannot read is
 refused rather than replaced.
+
+Oh My Pi runs extensions rather than shell hooks, so for it goguma writes one
+file of its own, `~/.omp/agent/extensions/goguma-agent-hook.ts`, which runs the
+same `goguma agent-hook` command on the agent's turn and tool events. A file at
+that path that goguma did not write is never replaced or deleted.
 
 `goguma hooks remove` takes out exactly what it added, leaving the rest of the
 file as it was, and is remembered, so the background service does not put the

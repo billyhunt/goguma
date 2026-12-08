@@ -6,8 +6,9 @@ import "time"
 // from a version string: an older daemon can accept a request while silently
 // ignoring fields it does not know.
 const (
-	CapabilityKeepAwakeExtend  = "keep_awake_extend"
-	CapabilityKeepDisplayAwake = "keep_display_awake"
+	CapabilityKeepAwakeExtend      = "keep_awake_extend"
+	CapabilityKeepDisplayAwake     = "keep_display_awake"
+	CapabilityKeepAwakeUntilCutout = "keep_awake_until_cutout"
 )
 
 // Status is the full daemon snapshot. This is the exact shape emitted by
@@ -35,6 +36,12 @@ type Status struct {
 	// client can render the countdown without a second call and without having
 	// to know the reserved job id it hides behind.
 	KeepAwakeUntil *time.Time `json:"keep_awake_until,omitempty"`
+
+	// KeepAwakeUntilBatteryPct is the charge the manual keep-awake ends at
+	// when it has no time limit (`goguma awake until-cutout`), 0 otherwise.
+	// KeepAwakeUntil is nil while it is set. On AC power it holds until it
+	// is released.
+	KeepAwakeUntilBatteryPct int `json:"keep_awake_until_battery_pct,omitempty"`
 
 	// NextWake is the OS wake time currently registered with the platform,
 	// nil if nothing is scheduled. Distinct from NextFire: this is the

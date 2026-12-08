@@ -71,6 +71,7 @@ Old global opt-out markers are treated as all harnesses opted out.
 | Codex CLI | `~/.codex/hooks.json` | `UserPromptSubmit`, `PostToolUse`, `Stop` |
 | Cursor | `~/.cursor/hooks.json` | `beforeSubmitPrompt`, `afterFileEdit`, `stop` |
 | Gemini CLI | `~/.gemini/settings.json` | `BeforeAgent`, `AfterTool`, `AfterAgent`, `SessionEnd` |
+| Oh My Pi | `~/.omp/agent/extensions/goguma-agent-hook.ts` (a file goguma owns) | `agent_start`, `tool_execution_end` and a five-minute timer while working; `agent_end`, `session_shutdown` |
 
 Restart the agent afterwards; hooks are read when it starts.
 
@@ -102,7 +103,10 @@ events; being wrong in that direction keeps a working machine awake, and being
 wrong in the other sleeps it mid-run.
 
 **Your existing hooks are kept.** goguma adds one line beside them, backs the
-file up first, and puts the original back if the result does not parse. See
+file up first, and puts the original back if the result does not parse. Oh My
+Pi runs extensions rather than shell hooks, so there goguma writes one file of
+its own instead, and never replaces or deletes a file of that name it did not
+write; `goguma hooks remove omp` deletes it. See
 [Security](../SECURITY.md#what-it-writes).
 
 ### If your agent is somewhere else
@@ -119,7 +123,7 @@ This is the answer for every agent not in the table above, and it is not a
 lesser one. The hold opens when the command starts and closes when it exits, so
 it needs no hook, no plugin, and no cooperation from the tool — which means it
 works for agents that have no hook system at all (Aider, Cline), for ones whose
-integration would mean shipping a plugin into their runtime (OpenCode, Pi), and
+integration would mean shipping a plugin into their runtime (OpenCode, upstream Pi), and
 for whatever comes out next month.
 
 The reason goguma does not instead write an alias into your `~/.zshrc` to do

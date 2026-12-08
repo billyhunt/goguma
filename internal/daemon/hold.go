@@ -74,6 +74,12 @@ type hold struct {
 	// takes one, and only while keep_display_awake is set; see
 	// syncKeepAwakeDisplayLocked.
 	displayAssertion power.IdleAssertion
+
+	// untilCutout marks a manual keep-awake with no time limit. It has no
+	// deadline: it ends when the battery reaches low_battery_cutout_pct on
+	// battery power (endKeepAwakeAtLowBattery), when a safety cutout fires, or
+	// when the user releases it.
+	untilCutout bool
 }
 
 // deadline is when this hold must be released regardless of what the job is
@@ -83,7 +89,12 @@ type hold struct {
 // A wake-only hold has no detection to wait for, so its window runs from the
 // job's fire time for exactly the ceiling; there is nothing to observe and
 // no reason to extend past it.
+//
+// An until-cutout keep-awake has no deadline and reports the zero time.
 func (h *hold) deadline() time.Time {
+	if h.untilCutout {
+		return time.Time{}
+	}
 	if h.job.Detection == model.DetectNone {
 		return h.fireAt.Add(h.ceiling)
 	}
@@ -94,7 +105,9 @@ func (h *hold) deadline() time.Time {
 }
 
 // expired reports whether the safety valve should fire.
-func (h *hold) expired(now time.Time) bool { return now.After(h.deadline()) }
+func (h *hold) expired(now time.Time) bool {
+	return !h.untilCutout && now.After(h.deadline())
+}
 
 // hardDeadline is the point past which a running job is released regardless.
 //

@@ -454,3 +454,114 @@ func TestKeepAwakeIsNotAJob(t *testing.T) {
 	}
 	d.bg.Wait()
 }
+
+func TestKeepAwakeUntilCutoutHasNoDeadlineAndEndsAtTheCutout(t *testing.T) {
+	d, plat := keepAwakeDaemon(t)
+	now := time.Date(2026, 12, 8, 22, 0, 0, 0, time.UTC)
+	cfg := config.Default()
+	d.cfg = cfg
+
+	resp, err := d.KeepAwakeUntilCutout(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !resp.Active || resp.Until != nil || resp.UntilBatteryPct != cfg.LowBatteryCutoutPct {
+		t.Fatalf("KeepAwakeUntilCutout returned %+v, want active, no deadline, ending at %d%%",
+			resp, cfg.LowBatteryCutoutPct)
+	}
+
+	// Past the twelve-hour ceiling a timed window could never reach: the
+	// deadline sweep must leave it alone.
+	d.enforceCeilings(now.Add(MaxKeepAwake+time.Hour), cfg)
+	if len(d.holds) != 1 {
+		t.Fatal("the deadline sweep released a keep-awake that has no deadline")
+	}
+	st := d.Status()
+	if st.KeepAwakeUntil != nil || st.KeepAwakeUntilBatteryPct != cfg.LowBatteryCutoutPct {
+		t.Fatalf("status KeepAwakeUntil = %v, KeepAwakeUntilBatteryPct = %d; want nil and %d",
+			st.KeepAwakeUntil, st.KeepAwakeUntilBatteryPct, cfg.LowBatteryCutoutPct)
+	}
+
+	// On AC, or above the cutout, or with an unread battery, it holds.
+	for _, s := range []power.State{
+		{OnAC: true, BatteryPct: 5},
+		{BatteryPct: cfg.LowBatteryCutoutPct + 1},
+		{BatteryPct: -1},
+	} {
+		d.endKeepAwakeAtLowBattery(s, cfg, now.Add(time.Hour))
+		if len(d.holds) != 1 {
+			t.Fatalf("released at %+v; it must hold until the battery reaches the cutout", s)
+		}
+	}
+
+	// At the cutout on battery it ends, with the lid open: the safety cutout
+	// only fires lid-closed, so this is the hold's own end point.
+	d.endKeepAwakeAtLowBattery(power.State{BatteryPct: cfg.LowBatteryCutoutPct}, cfg, now.Add(2*time.Hour))
+	if n := len(d.holds); n != 0 {
+		t.Fatalf("%d holds remain at the cutout", n)
+	}
+	if plat.assertions[0].released != 1 {
+		t.Error("ending at the cutout did not release the idle assertion")
+	}
+	if st := d.Status(); st.KeepAwakeUntilBatteryPct != 0 {
+		t.Errorf("KeepAwakeUntilBatteryPct = %d after it ended, want 0", st.KeepAwakeUntilBatteryPct)
+	}
+	d.bg.Wait()
+}
+
+func TestKeepAwakeUntilCutoutRefusedAtOrBelowTheCutout(t *testing.T) {
+	d, plat := keepAwakeDaemon(t)
+	d.cfg = config.Default()
+	d.lastState = power.State{BatteryPct: d.cfg.LowBatteryCutoutPct}
+
+	if _, err := d.KeepAwakeUntilCutout(time.Now()); err == nil {
+		t.Fatal("opened a keep-awake that would end on the next tick")
+	}
+	if len(d.holds) != 0 || len(plat.assertions) != 0 {
+		t.Errorf("refusal left %d holds and took %d assertions", len(d.holds), len(plat.assertions))
+	}
+
+	// Plugged in, the same charge is no reason to refuse.
+	d.lastState = power.State{OnAC: true, BatteryPct: d.cfg.LowBatteryCutoutPct}
+	if _, err := d.KeepAwakeUntilCutout(time.Now()); err != nil {
+		t.Fatalf("refused on AC power: %v", err)
+	}
+	d.bg.Wait()
+}
+
+func TestKeepAwakeUntilCutoutCannotBeExtendedButCanBeReplaced(t *testing.T) {
+	d, plat := keepAwakeDaemon(t)
+	now := time.Now()
+
+	if _, err := d.KeepAwakeUntilCutout(now); err != nil {
+		t.Fatal(err)
+	}
+	// Adding time would otherwise open a 30-minute window in its place and
+	// quietly shorten a hold the user asked to last until the battery ran low.
+	if _, err := d.ExtendKeepAwake(30*time.Minute, now.Add(time.Minute)); err == nil {
+		t.Fatal("extending a keep-awake with no deadline succeeded")
+	}
+	d.mu.RLock()
+	h := d.holds[model.KeepAwakeJobID]
+	d.mu.RUnlock()
+	if h == nil || !h.untilCutout {
+		t.Fatalf("the refused extend changed the open hold: %+v", h)
+	}
+	if len(plat.assertions) != 2 || plat.assertions[1].released != 1 || plat.assertions[0].released != 0 {
+		t.Error("the refused extend leaked its idle assertion or released the open hold's")
+	}
+
+	// A plain timed request replaces it, as any request replaces the window.
+	later := now.Add(2 * time.Minute)
+	resp, err := d.KeepAwake(time.Hour, later)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Until == nil || !resp.Until.Equal(later.Add(time.Hour)) || resp.UntilBatteryPct != 0 {
+		t.Fatalf("replacement = %+v, want a one-hour window from the request", resp)
+	}
+	if plat.assertions[0].released != 1 {
+		t.Error("the replaced until-cutout hold's assertion was not released")
+	}
+	d.bg.Wait()
+}

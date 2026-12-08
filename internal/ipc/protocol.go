@@ -204,11 +204,17 @@ type SkipNextReq struct {
 //
 // Asking again while one is open replaces it, unless Extend is set: then For
 // is added to the current deadline, or runs from now if nothing is open.
+//
+// UntilCutout asks for a window with no time limit instead, ending when the
+// battery reaches low_battery_cutout_pct on battery power. For is ignored and
+// Extend must be false. Check model.CapabilityKeepAwakeUntilCutout first: an
+// older daemon ignores the field and reads For 0 as a cancel.
 type KeepAwakeReq struct {
 	// Duration is how long to stay awake. Zero or negative cancels, or is
 	// refused when Extend is set.
-	For    model.Duration `json:"for"`
-	Extend bool           `json:"extend,omitempty"`
+	For         model.Duration `json:"for"`
+	Extend      bool           `json:"extend,omitempty"`
+	UntilCutout bool           `json:"until_cutout,omitempty"`
 }
 
 // KeepAwakeResp reports the window that is actually in force, which is not
@@ -220,6 +226,9 @@ type KeepAwakeResp struct {
 	// adjusted, so the caller can say so rather than appearing to ignore what
 	// the user typed.
 	Clamped bool `json:"clamped,omitempty"`
+	// UntilBatteryPct is set instead of Until for a window with no time
+	// limit: the charge it ends at on battery power.
+	UntilBatteryPct int `json:"until_battery_pct,omitempty"`
 }
 
 // RunStartReq opens an ephemeral hold for a command the CLI is wrapping.

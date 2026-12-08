@@ -487,8 +487,11 @@ func runUninstall(ctx *Context, args []string) error {
 	}
 	for _, h := range agenthooks.Harnesses {
 		if h.Present() && agenthooks.Inspect(h, gogumaBinDir()).Installed {
-			r.Printf("  %s %s %s\n", r.Muted("·"), shortenHome(h.Path()),
-				r.Muted("(goguma's line only)"))
+			what := "(goguma's line only)"
+			if h.OwnsFile() {
+				what = "(goguma's own file)"
+			}
+			r.Printf("  %s %s %s\n", r.Muted("·"), shortenHome(h.Path()), r.Muted(what))
 		}
 	}
 	for _, w := range wraps.crontab {
@@ -680,17 +683,12 @@ func removeAgentHooks(ctx *Context) {
 		if !h.Present() || !agenthooks.Inspect(h, binDir).Installed {
 			continue
 		}
-		doc, err := agenthooks.ReadConfig(h.Path())
-		if err != nil {
-			r.Problem(fmt.Sprintf("couldn't read %s to remove goguma's hook", shortenHome(h.Path())), err.Error())
-			continue
-		}
-		if _, err := agenthooks.WriteConfig(h.Path(), agenthooks.Apply(doc, h, binDir, true)); err != nil {
+		if _, err := agenthooks.Configure(h, binDir, true); err != nil {
 			r.Problem(fmt.Sprintf("couldn't remove goguma's hook from %s", shortenHome(h.Path())), err.Error())
 			continue
 		}
 		r.Printf("%s %s\n", r.Good(r.Sym().OK),
-			r.Muted("removed goguma's line from "+h.Name))
+			r.Muted("removed goguma's hook from "+h.Name))
 	}
 }
 

@@ -56,7 +56,7 @@ func TestInstallKeepsWhatWasAlreadyThere(t *testing.T) {
 		}
 	}`)
 
-	after := Apply(before, h, "/opt/bin", false)
+	after := apply(before, h, "/opt/bin", false)
 
 	// Unrelated settings are untouched.
 	if after["model"] != "opus" {
@@ -100,9 +100,9 @@ func TestInstallingTwiceChangesNothingTheSecondTime(t *testing.T) {
 	h := claudeHarness(t)
 	doc := decode(t, `{"hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": "mine"}]}]}}`)
 
-	once := Apply(doc, h, "/opt/bin", false)
+	once := apply(doc, h, "/opt/bin", false)
 	first, _ := json.Marshal(once)
-	twice := Apply(once, h, "/opt/bin", false)
+	twice := apply(once, h, "/opt/bin", false)
 	second, _ := json.Marshal(twice)
 
 	if string(first) != string(second) {
@@ -133,7 +133,7 @@ func TestRemoveLeavesTheFileAsItWasFound(t *testing.T) {
 	original := decode(t, src)
 	working := decode(t, src)
 
-	after := Apply(Apply(working, h, "/opt/bin", false), h, "/opt/bin", true)
+	after := apply(apply(working, h, "/opt/bin", false), h, "/opt/bin", true)
 	if !reflect.DeepEqual(original, after) {
 		a, _ := json.Marshal(original)
 		b, _ := json.Marshal(after)
@@ -147,7 +147,7 @@ func TestRemoveLeavesTheFileAsItWasFound(t *testing.T) {
 func TestRemoveDropsAnEventItAddedEntirely(t *testing.T) {
 	h := claudeHarness(t)
 	doc := map[string]any{}
-	after := Apply(Apply(doc, h, "/opt/bin", false), h, "/opt/bin", true)
+	after := apply(apply(doc, h, "/opt/bin", false), h, "/opt/bin", true)
 	if len(after) != 0 {
 		b, _ := json.Marshal(after)
 		t.Errorf("remove left something behind in an untouched file: %s", b)
@@ -159,7 +159,7 @@ func TestRemoveDropsAnEventItAddedEntirely(t *testing.T) {
 // silence, which is the worst way for this to fail.
 func TestCursorGetsItsOwnShape(t *testing.T) {
 	h := cursorHarness(t)
-	doc := Apply(map[string]any{}, h, "/opt/bin", false)
+	doc := apply(map[string]any{}, h, "/opt/bin", false)
 
 	if doc["version"] != 1 {
 		t.Errorf("version = %v, want 1; Cursor requires it", doc["version"])
@@ -179,7 +179,7 @@ func TestCursorGetsItsOwnShape(t *testing.T) {
 // must not quietly downgrade the file.
 func TestAnExistingVersionIsNotOverwritten(t *testing.T) {
 	h := cursorHarness(t)
-	doc := Apply(map[string]any{"version": float64(2)}, h, "/opt/bin", false)
+	doc := apply(map[string]any{"version": float64(2)}, h, "/opt/bin", false)
 	if doc["version"] != float64(2) {
 		t.Errorf("version = %v, want the file's own 2", doc["version"])
 	}
@@ -195,7 +195,7 @@ func TestUnparseableConfigIsRefusedRatherThanReplaced(t *testing.T) {
 	if err := os.WriteFile(path, broken, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ReadConfig(path); err == nil {
+	if _, err := readConfig(path); err == nil {
 		t.Fatal("a broken config was read as if it were fine")
 	}
 	got, _ := os.ReadFile(path)
@@ -211,7 +211,7 @@ func TestWriteKeepsABackup(t *testing.T) {
 	if err := os.WriteFile(path, []byte(`{"model":"opus"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	backup, err := WriteConfig(path, map[string]any{"model": "sonnet"})
+	backup, err := writeConfig(path, map[string]any{"model": "sonnet"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -264,12 +264,30 @@ func containsCmd(cmds []string, want string) bool {
 func TestRemovingLeavesNoCommandPointingAtAMissingBinary(t *testing.T) {
 	for _, h := range Harnesses {
 		t.Run(h.ID, func(t *testing.T) {
-			installed := Apply(map[string]any{}, h, "/opt/bin", false)
-			if len(CommandsIn(installed, h)) == 0 {
-				t.Fatal("nothing was installed to remove")
+			withHarnessHome(t, h)
+			if _, err := Configure(h, "/opt/bin", false); err != nil {
+				t.Fatal(err)
 			}
-			after := Apply(installed, h, "/opt/bin", true)
-			for _, c := range CommandsIn(after, h) {
+			if st := Inspect(h, "/opt/bin"); !st.Installed || st.Stale || st.Err != nil {
+				t.Fatalf("nothing usable was installed to remove: %+v", st)
+			}
+			if _, err := Configure(h, "/opt/bin", true); err != nil {
+				t.Fatal(err)
+			}
+			if st := Inspect(h, "/opt/bin"); st.Installed || st.Err != nil {
+				t.Errorf("still installed after removal: %+v", st)
+			}
+			if h.OwnsFile() {
+				if _, err := os.Stat(h.Path()); !os.IsNotExist(err) {
+					t.Errorf("goguma's own file survived removal: %v", err)
+				}
+				return
+			}
+			doc, err := readConfig(h.Path())
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, c := range CommandsIn(doc, h) {
 				if strings.Contains(c, Marker) {
 					t.Errorf("a goguma command survived removal: %q", c)
 				}
@@ -289,8 +307,8 @@ func TestRemovingLeavesNoCommandPointingAtAMissingBinary(t *testing.T) {
 // looking for a command naming the second.
 func TestRemovingWorksEvenIfGogumaMovedSinceInstalling(t *testing.T) {
 	h := claudeHarness(t)
-	old := Apply(map[string]any{}, h, "/usr/local/bin", false)
-	after := Apply(old, h, "/Users/someone/.local/bin", true)
+	old := apply(map[string]any{}, h, "/usr/local/bin", false)
+	after := apply(old, h, "/Users/someone/.local/bin", true)
 	for _, c := range CommandsIn(after, h) {
 		if strings.Contains(c, Marker) {
 			t.Errorf("an entry from the old location survived: %q", c)

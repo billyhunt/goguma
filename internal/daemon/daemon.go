@@ -365,6 +365,7 @@ func (d *Daemon) tick(ctx context.Context, now time.Time) {
 
 	// Safety first: evaluate cutouts before opening anything new.
 	d.evaluateCutouts(st, cfg, now)
+	d.endKeepAwakeAtLowBattery(st, cfg, now)
 
 	if !paused {
 		d.openDueWindows(ctx, now, cfg)

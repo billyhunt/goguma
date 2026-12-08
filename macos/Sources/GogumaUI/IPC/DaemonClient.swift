@@ -194,6 +194,17 @@ extension DaemonClient {
         )
     }
 
+    /// Holds sleep off with no time limit, until the battery reaches the
+    /// low-battery cutout on battery power. Call only when the daemon
+    /// advertises `keep_awake_until_cutout`.
+    func keepAwakeUntilCutout() async throws -> KeepAwakeResponse {
+        try await call(
+            .keepAwake,
+            payload: KeepAwakeRequest.untilCutout,
+            expecting: KeepAwakeResponse.self
+        )
+    }
+
     func pause() async throws {
         try await send(.pause)
     }

@@ -127,3 +127,19 @@ Status adds a `capabilities` list without changing the schema version or any exi
 - Files: `internal/cli/hookscmd.go`, `internal/daemon/agenthooks.go`, `internal/config/hookoptout.go`, `internal/paths/paths.go`
 - Check: `go test ./internal/config/ ./internal/cli/ ./internal/daemon/` covers targeted remove/install, bare remove, legacy migration and selective daemon repair. Removing one harness must not stop repair of another.
 
+
+## 16. Keep awake until the battery cutout
+
+`goguma awake until-cutout`, and Keep Awake > "Until 10% Battery" in the popover, open a manual hold with no time limit. On battery it ends at `low_battery_cutout_pct`, lid open or closed, and the Mac then sleeps normally; on AC it holds until released. The thermal cutout still applies. It is refused at or below the cutout, `awake +<time>` is refused while it is open, and a timed request replaces it. Status reports `keep_awake_until_battery_pct` (and no `keep_awake_until`) while it is open. Daemons advertise `keep_awake_until_cutout`; the CLI and app check it before sending, because an older daemon reads the request's zero duration as a cancel.
+
+- Commits: `112c56d`
+- Files: `internal/daemon/keepawake.go`, `hold.go`, `daemon.go`, `handlers.go`, `internal/ipc/protocol.go`, `internal/model/status.go`, `internal/cli/awake.go`, `status.go`, `macos/Sources/GogumaUI/IPC/DaemonClient.swift`, `Model/Models.swift`, `Views/PopoverView.swift`
+- Check: `go test ./internal/daemon/ -run KeepAwake ./internal/cli/ -run Awake`. By hand: `goguma awake until-cutout`, then `goguma status` shows "until the battery reaches 10%" and `pmset -g` shows `SleepDisabled 1`; the popover's Keep Awake cell reads "Stop at 10%".
+
+## 17. Oh My Pi agent hook
+
+`omp` is a fifth harness. goguma owns `~/.omp/agent/extensions/goguma-agent-hook.ts` instead of editing a JSON config: the extension calls `goguma agent-hook` with stdin ignored, renewing on `agent_start`, `tool_execution_end` and every 5 minutes while working, and stopping on a settled `agent_end` (not `willContinue` or `awaitingAsyncWork`) or `session_shutdown`. Each session, subagents included, holds under its own id. `agenthooks.Configure` handles both harness kinds for the daemon's reconcile, `goguma hooks` and uninstall. A file at that path without goguma's marker is reported and never overwritten or deleted.
+
+- Commits: `3918650`
+- Files: `internal/agenthooks/agenthooks.go`, `extension.go`, `internal/cli/hookscmd.go`, `install.go`, `internal/daemon/agenthooks.go`, `Docs/CODING-AGENTS.md`, `README.md`, `SECURITY.md`
+- Check: `go test ./internal/agenthooks/ ./internal/daemon/ -run 'Omp|Reconcil'` (`TestOmpExtensionParses` needs `bun`). By hand: `goguma hooks install omp`, run an `omp` prompt with a tool call, and `goguma status` lists the session while it works and drops it when the turn ends.
